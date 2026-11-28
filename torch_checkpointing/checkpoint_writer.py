@@ -12,6 +12,7 @@ determining checkpoint layout, configuring the writer, and defining hooks
 for custom actions during the checkpoint writing process.
 """
 
+import errno
 import json
 import logging
 import warnings
@@ -65,6 +66,17 @@ class CheckpointWriterConfig:
             directory and rename it onto the final path once every rank has finished.
             Defaults to True. If false, writer will write directly to the final path.
             Requires a barrier to be configured when True.
+        replace_existing: Whether a commit that finds a directory at the final
+            path, such as an earlier checkpoint, replaces it. Defaults to False,
+            where the commit raises ``FileExistsError``. When True, role rank 0
+            deletes that directory, ``metadata.pkl`` first so a partly deleted
+            checkpoint never looks complete, then renames the staging directory
+            onto the final path. A file or a symlink at the final path is
+            never replaced. The old checkpoint is deleted only after every
+            rank has written the new one, but a crash during the delete leaves
+            neither loadable at that path until it is saved again. Requires
+            ``write_to_temp_dir=True``; see ``docs/storage.md`` for which storage
+            renames atomically.
     """
 
     checkpoint_write_barrier_timeout_sec: int = 600
@@ -74,6 +86,7 @@ class CheckpointWriterConfig:
     file_write_max_threads: int = 1
     temp_dir_prefix: str = DEFAULT_TEMP_DIR_PREFIX
     write_to_temp_dir: bool = True
+    replace_existing: bool = False
 
     def __post_init__(self) -> None:
         if self.file_write_max_threads < 1:
@@ -86,6 +99,11 @@ class CheckpointWriterConfig:
         if self.write_to_temp_dir and not self.temp_dir_prefix:
             raise ValueError(
                 "temp_dir_prefix must be non-empty when writing to a temp dir"
+            )
+        if self.replace_existing and not self.write_to_temp_dir:
+            raise ValueError(
+                "replace_existing=True requires write_to_temp_dir=True: the final "
+                "path is replaced by renaming the staging directory onto it."
             )
 
 
@@ -353,7 +371,7 @@ class CheckpointWriter:
             )
             if wrote_to_tmp or self._storage.exists(tmp_dir_path):
                 logger.info("Moving checkpoint to final directory")
-                self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+                self._commit(tmp_dir_path, final_path)
                 logger.info(
                     "Finished moving checkpoint to final directory",
                     extra=event_logger(
@@ -378,6 +396,48 @@ class CheckpointWriter:
         )
 
         return None
+
+    def _commit(self, tmp_dir_path: Path, final_path: Path) -> None:
+        """Rename the staging directory onto ``final_path`` (role rank 0 only).
+
+        With ``replace_existing``, a ``final_path`` the rename refuses as
+        occupied is deleted, ``metadata.pkl`` first, and the rename retried.
+        """
+        try:
+            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+        except FileExistsError as error:
+            if not self._args.config.replace_existing:
+                raise
+            # ENOTDIR: the rename found something other than a directory, such
+            # as a symlink, which isdir would follow into another checkpoint.
+            if error.errno == errno.ENOTDIR or not self._storage.isdir(final_path):
+                raise NotADirectoryError(
+                    errno.ENOTDIR,
+                    "replace_existing only replaces a checkpoint directory",
+                    str(final_path),
+                ) from error
+            replace_event_logger = EventLogger()
+            logger.warning("Replacing existing checkpoint at %s", final_path)
+            # The marker goes first: a delete cut short then leaves a directory
+            # readers skip as incomplete, never a marker over missing files.
+            try:
+                self._storage.delete(final_path / METADATA_FILE_NAME)
+            except FileNotFoundError:
+                pass  # Already deleted by an interrupted replace.
+            try:
+                self._storage.rmdir(final_path)
+            except FileNotFoundError:
+                # On a store whose directories are key prefixes, deleting the
+                # last file already removed the directory.
+                pass
+            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+            logger.info(
+                "Replaced existing checkpoint",
+                extra=replace_event_logger(
+                    EventType.LOG_METRIC,
+                    metric_name=f"{self._metric_prefix}.execute.replace_existing.latency_ms",
+                ),
+            )
 
     def _write_keys(
         self,
