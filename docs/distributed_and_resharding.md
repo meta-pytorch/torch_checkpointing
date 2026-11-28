@@ -203,6 +203,7 @@ class CheckpointWriterConfig:
     file_write_max_threads: int = 1
     temp_dir_prefix: str = DEFAULT_TEMP_DIR_PREFIX  # "tmp_"
     write_to_temp_dir: bool = True
+    replace_existing: bool = False
 ```
 
 `DefaultStoreBarrierConfig` is the default because it costs nothing to hold: it
@@ -230,7 +231,41 @@ out, build a new writer rather than reusing it: ranks that did and did not pass
 the barrier no longer agree on the barrier sequence.
 
 The temporary-directory-then-rename dance is what makes a checkpoint atomic:
-readers never observe a half-written directory.
+readers never observe a half-written directory, on storage that renames a
+directory in one step (see
+[Choosing storage for checkpoints](storage.md#choosing-storage-for-checkpoints)).
+
+Rank 0's cleanup in step 2 deletes the leftover directory file by file, so its
+time grows with the number of files in it, while the other ranks wait at the
+staging barrier.
+
+### Replacing an existing checkpoint
+
+By default, step 6 refuses a final path that already holds a checkpoint and
+raises `FileExistsError`. Set `replace_existing=True` (it requires
+`write_to_temp_dir=True`) to replace it instead. Role rank 0 then:
+
+1. deletes the existing checkpoint's `metadata.pkl`, so a partly deleted
+   checkpoint never looks complete;
+2. deletes the rest of the existing checkpoint;
+3. renames the temporary directory onto the final path.
+
+The old checkpoint is deleted only after every rank has written the new one, at
+the write barrier. A crash during the delete leaves a final path without
+`metadata.pkl`, which readers skip as incomplete and the next save of the path
+replaces; until then, neither checkpoint can be loaded from that path. The delete
+takes one call per object, so on remote storage that window grows with the
+number of files.
+
+A file or a symlink at the final path raises `NotADirectoryError`; a symlink is
+never followed into the directory it points at. Any rename error other than
+`FileExistsError` propagates without touching the final path.
+
+```python
+config = SyncCheckpointSaverConfig(
+    writer_config=CheckpointWriterConfig(replace_existing=True),
+)
+```
 
 ### Disabling the temporary directory
 
