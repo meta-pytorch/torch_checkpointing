@@ -49,7 +49,7 @@ class CheckpointWriterConfig:
 
     Attributes:
         checkpoint_write_barrier_timeout_sec: Maximum time in seconds to wait for all ranks
-            to reach the checkpoint barrier before timing out. Default is 600 seconds.
+            at each of the writer's barriers before timing out. Default is 600 seconds.
         barrier_config: Complete configuration for the synchronization barrier that
             commits the write. Defaults to ``DefaultStoreBarrierConfig``, which
             coordinates on the store the process group already has and costs a
@@ -204,7 +204,6 @@ class CheckpointWriter:
         Returns:
             Optional[Future[None]]: A future for tracking the write operation, if applicable.
         """
-        event_logger = EventLogger()
         logger.debug(
             f"Writing checkpoint to {path} for rank {self._args.rank_info.global_rank}"
         )
@@ -212,15 +211,49 @@ class CheckpointWriter:
         if self._args.pre_write_callback is not None:
             self._args.pre_write_callback(
                 CallbackArgs(
-                    path=str(path), storage=self._storage, event_logger=event_logger
+                    path=str(path), storage=self._storage, event_logger=EventLogger()
                 )
             )
 
         final_path = Path(path)
         if self._args.config.write_to_temp_dir:
             tmp_dir_path = _temp_dir_path(final_path, self._args.config.temp_dir_prefix)
+            # Times rank 0's cleanup and every rank's wait at the staging
+            # barrier. Logged as a metric only, so CHECKPOINT_BARRIER_START/END
+            # still pair once per save, around the write barrier.
+            staging_event_logger = EventLogger()
+            if self._args.rank_info.role_rank == 0 and self._storage.isdir(
+                tmp_dir_path
+            ):
+                logger.warning(
+                    "Removing leftover staging directory %s before writing.",
+                    tmp_dir_path,
+                )
+                self._storage.rmdir(tmp_dir_path)
+            # Every rank waits here even when rank 0 found nothing: other ranks
+            # cannot know whether a leftover existed, and must not write into
+            # tmp_dir_path until rank 0 has cleared it.
+            # CheckpointWriterConfig.__post_init__ only stages with a barrier.
+            assert self._barrier is not None
+            logger.info(
+                f"Waiting for all ranks at staging barrier with timeout {self._args.config.checkpoint_write_barrier_timeout_sec}s",
+            )
+            self._barrier.execute_barrier(
+                self._args.config.checkpoint_write_barrier_timeout_sec,
+            )
+            logger.info(
+                "All ranks passed staging barrier",
+                extra=staging_event_logger(
+                    EventType.LOG_METRIC,
+                    metric_name=f"{self._metric_prefix}.execute.staging.latency_ms",
+                ),
+            )
         else:
             tmp_dir_path = final_path
+
+        # Started after the staging barrier, so the filesystem metrics below
+        # time this rank's writes rather than its wait for the slowest rank.
+        event_logger = EventLogger()
 
         state_dict = checkpoint_info.state_dict
         save_items: list[tuple[str, LayoutInfo, Path]] = []

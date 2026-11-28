@@ -40,7 +40,7 @@ from torch_checkpointing.checkpoint_writer import (
     CheckpointWriterConfig,
     DEFAULT_TEMP_DIR_PREFIX,
 )
-from torch_checkpointing.logging_utils import EventLogger
+from torch_checkpointing.logging_utils import EventLogger, EventType, ExtraFields
 from torch_checkpointing.storage.filesystem import (
     LocalFileSystemStorage,
     LocalFileSystemStorageConfig,
@@ -468,6 +468,8 @@ class TestCheckpointWriter(TestCase):
         expected_tmp_path = Path(self.temp_dir) / f"{prefix}checkpoint_0003000"
         mock_pre_finalize_callback = mock.MagicMock()
         mock_finalize_callback = mock.MagicMock()
+        expected_tmp_path.mkdir()
+        (expected_tmp_path / "model_99.pt").write_bytes(b"orphan")
         probe = probe = _ConcurrencyProbe(1)
         writer = self._writer(
             probe,
@@ -476,6 +478,12 @@ class TestCheckpointWriter(TestCase):
             pre_finalize_callback=mock_pre_finalize_callback,
             finalize_callback=mock_finalize_callback,
         )
+        writer._storage = mock.Mock(wraps=writer._storage)
+        calls_at_barrier: list[int] = []
+        writer._barrier = mock.Mock()
+        writer._barrier.execute_barrier.side_effect = lambda _t: (
+            calls_at_barrier.append(len(writer._storage.mock_calls))
+        )
         writer.write(str(final_path), self._raw_checkpoint_info())
         self.assertEqual(mock_pre_finalize_callback.call_count, 1)
         self.assertEqual(
@@ -483,10 +491,57 @@ class TestCheckpointWriter(TestCase):
         )
         self.assertEqual(mock_finalize_callback.call_count, 1)
         self.assertEqual(mock_finalize_callback.call_args.args[0].path, str(final_path))
+        # Clearing a leftover staging dir is rank 0's: rank 1 makes no storage
+        # call before the staging barrier and leaves the leftover alone.
+        self.assertEqual(len(calls_at_barrier), 2)
+        self.assertEqual(calls_at_barrier[0], 0)
+        self.assertTrue((expected_tmp_path / "model_99.pt").exists())
 
         # Not renamed -- temp dir still exists
         self.assertFalse(final_path.exists())
         self.assertTrue(expected_tmp_path.exists())
+
+    def test_write_clears_a_leftover_staging_dir_before_writing(self):
+        final_path = Path(self.temp_dir) / "checkpoint_0006000"
+        leftover = Path(self.temp_dir) / "tmp_checkpoint_0006000"
+        leftover.mkdir()
+        (leftover / "model_99.pt").write_bytes(b"orphan")
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+        seen = []
+        writer._barrier = mock.Mock()
+        writer._barrier.execute_barrier.side_effect = lambda _t: seen.append(
+            (leftover / "model_99.pt").exists()
+        )
+        writer.write(str(final_path), self._raw_checkpoint_info())
+        self.assertFalse(seen[0])  # cleared before the staging barrier
+        self.assertEqual(
+            sorted(p.name for p in final_path.iterdir()),
+            ["first.bin", "metadata.bin", "second.bin"],
+        )
+        self.assertFalse(leftover.exists())
+
+    def test_staging_barrier_emits_one_barrier_event_pair(self):
+        """The staging barrier logs only its latency, so barrier events still pair once."""
+        final_path = Path(self.temp_dir) / "checkpoint_0006500"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+
+        with mock.patch.object(checkpoint_writer_module.logger, "info") as info:
+            writer.write(str(final_path), self._raw_checkpoint_info())
+
+        extras = [
+            call.kwargs["extra"]
+            for call in info.call_args_list
+            if "extra" in call.kwargs
+        ]
+        event_types = [extra[str(ExtraFields.LOG_TYPE_NAME)] for extra in extras]
+        self.assertEqual(event_types.count(str(EventType.CHECKPOINT_BARRIER_START)), 1)
+        self.assertEqual(event_types.count(str(EventType.CHECKPOINT_BARRIER_END)), 1)
+        staging_metrics = [
+            extra["metric_name"]
+            for extra in extras
+            if (extra["metric_name"] or "").endswith(".execute.staging.latency_ms")
+        ]
+        self.assertEqual(len(staging_metrics), 1)
 
     def test_write_with_barrier_rejects_preexisting_final_dir(self):
         """Test that committing onto a non-empty final path fails loudly."""
@@ -563,8 +618,11 @@ class TestCheckpointWriter(TestCase):
             )
         )
         self.assertIsInstance(writer._barrier, _NoopBarrier)
+        writer._barrier = mock.Mock()
 
         writer.write(str(final_path), self._raw_checkpoint_info())
+
+        self.assertEqual(writer._barrier.execute_barrier.call_count, 1)
 
         self.assertEqual(storage_config.rename_calls, [])
         self.assertFalse(tmp_path.exists())
@@ -665,9 +723,11 @@ class TestCheckpointWriter(TestCase):
             CheckpointWriteInfo(checkpoint_items=items),
         )
 
+        # The staging barrier holds every rank until rank 0 has cleared any
+        # leftover staging dir.
         self.assertEqual(
             events,
-            ["pre_write", "pre_finalize", "barrier", "finalize"],
+            ["pre_write", "barrier", "pre_finalize", "barrier", "finalize"],
         )
         self.assertFalse(temporary_path.exists())
 
