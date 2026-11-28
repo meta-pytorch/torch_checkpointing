@@ -340,21 +340,27 @@ class CheckpointWriter:
             logger.info("No barrier configured, skipping synchronization")
 
         # rename back to original path for atomicity. It's important this is done
-        # immediately after the barrier to ensure all ranks have finished writing
-        if (
-            self._args.config.write_to_temp_dir
-            and self._storage.exists(tmp_dir_path)
-            and self._args.rank_info.role_rank == 0
-        ):
-            logger.info("Moving checkpoint to final directory")
-            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
-            logger.info(
-                "Finished moving checkpoint to final directory",
-                extra=event_logger(
-                    EventType.LOG_METRIC,
-                    metric_name=f"{self._metric_prefix}.execute.rename.latency_ms",
-                ),
+        # immediately after the barrier to ensure all ranks have finished writing.
+        # Only role rank 0 commits, so other ranks make no storage call here.
+        # When rank 0 itself wrote into the staging directory it must still be
+        # there, so rename without probing: if something deleted it, the rename
+        # raises instead of the save reporting success with nothing committed.
+        # Only a save in which rank 0 wrote nothing probes first, so an empty
+        # save stays a quiet no-op.
+        if self._args.config.write_to_temp_dir and self._args.rank_info.role_rank == 0:
+            wrote_to_tmp = bool(save_items) or bool(
+                checkpoint_info.serialized_distributed_metadata
             )
+            if wrote_to_tmp or self._storage.exists(tmp_dir_path):
+                logger.info("Moving checkpoint to final directory")
+                self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+                logger.info(
+                    "Finished moving checkpoint to final directory",
+                    extra=event_logger(
+                        EventType.LOG_METRIC,
+                        metric_name=f"{self._metric_prefix}.execute.rename.latency_ms",
+                    ),
+                )
 
         # Execute finalize callback if available
         if self._args.finalize_callback is not None:

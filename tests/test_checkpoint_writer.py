@@ -491,10 +491,10 @@ class TestCheckpointWriter(TestCase):
         )
         self.assertEqual(mock_finalize_callback.call_count, 1)
         self.assertEqual(mock_finalize_callback.call_args.args[0].path, str(final_path))
-        # Clearing a leftover staging dir is rank 0's: rank 1 makes no storage
-        # call before the staging barrier and leaves the leftover alone.
-        self.assertEqual(len(calls_at_barrier), 2)
+        # Clearing a leftover staging dir and committing are rank 0's: rank 1
+        # touches storage only between the staging and write barriers.
         self.assertEqual(calls_at_barrier[0], 0)
+        self.assertEqual(len(writer._storage.mock_calls), calls_at_barrier[-1])
         self.assertTrue((expected_tmp_path / "model_99.pt").exists())
 
         # Not renamed -- temp dir still exists
@@ -542,6 +542,33 @@ class TestCheckpointWriter(TestCase):
             if (extra["metric_name"] or "").endswith(".execute.staging.latency_ms")
         ]
         self.assertEqual(len(staging_metrics), 1)
+
+    def test_commit_raises_when_staging_dir_vanished(self):
+        """A staging directory deleted under the save fails the commit, not silently."""
+        final_path = Path(self.temp_dir) / "checkpoint_0008000"
+        tmp_path = Path(self.temp_dir) / f"{DEFAULT_TEMP_DIR_PREFIX}checkpoint_0008000"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+        real_write_metadata = CheckpointWriter._write_metadata
+
+        def write_metadata_then_lose_staging(self_, dir_path, *args, **kwargs):
+            real_write_metadata(self_, dir_path, *args, **kwargs)
+            shutil.rmtree(tmp_path)
+
+        with mock.patch.object(
+            CheckpointWriter, "_write_metadata", write_metadata_then_lose_staging
+        ):
+            with self.assertRaises(FileNotFoundError):
+                writer.write(str(final_path), self._raw_checkpoint_info())
+        self.assertFalse(final_path.exists())
+
+    def test_empty_save_without_metadata_is_still_a_noop(self):
+        """A save that writes nothing and has no metadata commits nothing, quietly."""
+        final_path = Path(self.temp_dir) / "checkpoint_0008100"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+
+        writer.write(str(final_path), CheckpointWriteInfo(checkpoint_items={}))
+
+        self.assertFalse(final_path.exists())
 
     def test_write_with_barrier_rejects_preexisting_final_dir(self):
         """Test that committing onto a non-empty final path fails loudly."""
