@@ -25,27 +25,26 @@ class TensorSlice:
 
     def __post_init__(self) -> None:
         ndim = len(self.local_offsets)
-        assert len(self.slice_shape) == ndim, (
-            "TensorSlice fields must have the same number of dimensions"
-        )
-        assert all(offset >= 0 for offset in self.local_offsets), (
-            f"TensorSlice geometry must be nonnegative: {self.local_offsets=}"
-        )
-        assert all(size >= 0 for size in self.slice_shape), (
-            f"TensorSlice geometry must be nonnegative: {self.slice_shape=}"
-        )
-        assert len(self.global_shape) == len(self.global_offsets) == ndim, (
-            "TensorSlice fields must have the same number of dimensions"
-        )
-        assert all(size >= 0 for size in self.global_shape), (
-            f"TensorSlice geometry must be nonnegative: {self.global_shape=}"
-        )
-        assert all(offset >= 0 for offset in self.global_offsets), (
-            f"TensorSlice geometry must be nonnegative: {self.global_offsets=}"
-        )
-        for dimension, (offset, size, global_size) in enumerate(
-            zip(self.global_offsets, self.slice_shape, self.global_shape)
+        assert (
+            len(self.slice_shape)
+            == len(self.global_shape)
+            == len(self.global_offsets)
+            == ndim
+        ), "TensorSlice fields must have the same number of dimensions"
+        for dimension, (offset, local_offset, size, global_size) in enumerate(
+            zip(
+                self.global_offsets,
+                self.local_offsets,
+                self.slice_shape,
+                self.global_shape,
+            )
         ):
+            assert (
+                offset >= 0 and local_offset >= 0 and size >= 0 and global_size >= 0
+            ), (
+                f"TensorSlice geometry must be nonnegative in dimension {dimension}: "
+                f"{offset=}, {local_offset=}, {size=}, {global_size=}"
+            )
             assert offset + size <= global_size, (
                 f"TensorSlice does not fit in dimension {dimension}: "
                 f"{offset=}, {size=}, {global_size=}"
