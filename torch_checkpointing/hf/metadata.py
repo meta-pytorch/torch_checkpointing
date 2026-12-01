@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 
+import torch
+
 from ..checkpoint_layout import LayoutInfo, SafetensorsSerialization
 from ..distributed_metadata import (
     DistributedItemMetadata,
@@ -35,7 +37,6 @@ from ..dtensor_metadata import (
 )
 from ..metadata_serialization import DistributedMetadataFormat
 from ..safetensors_metadata import SafetensorsFileMetadata
-from ..serialized_tensor_slice import contiguous_strides, SerializedTensorSlice
 from ..storage.base_storage import Storage
 from ..types import NestedPath
 
@@ -156,20 +157,19 @@ def _read_headers(
             executor.map(
                 partial(SafetensorsFileMetadata.from_file, storage),
                 paths,
-                range(len(paths)),
             )
         )
 
 
 def _shard_file_tensor_metadata(
-    shard_rank: int, tensor: SerializedTensorSlice
+    shard_rank: int, tensor: torch.Tensor
 ) -> GlobalObjectMetadata:
     """Describe a tensor stored whole in the shard file for ``shard_rank``."""
     return GlobalObjectMetadata(
         sharding_metadata=DTensorShardingMetadata(
-            global_shape=tensor.slice_shape,
-            dtype=str(tensor.torch_dtype),
-            stride=contiguous_strides(tensor.slice_shape),
+            global_shape=tuple(tensor.shape),
+            dtype=str(tensor.dtype),
+            stride=tuple(tensor.stride()),
             mesh_spec=get_device_mesh_spec(
                 device_type="cpu",
                 mesh_shape=(1,),

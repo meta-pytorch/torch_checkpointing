@@ -39,7 +39,6 @@ from torch_checkpointing.dtensor_metadata import (
     ShardSpec,
 )
 from torch_checkpointing.resharding import LoadPlan
-from torch_checkpointing.safetensors_metadata import SafetensorsFileMetadata
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from torch_checkpointing.types import NestedPath
 
@@ -399,13 +398,3 @@ def test_load_reshards_safetensors_shards_described_by_native_metadata(
 
     assert missing == []
     torch.testing.assert_close(target["weight"], whole)
-
-
-def test_safetensors_meta_tensors_name_the_file_for_a_missing_fqn() -> None:
-    metadata = SafetensorsFileMetadata(file_path="model.safetensors", tensors={})
-
-    with pytest.raises(
-        KeyError,
-        match="'missing' is not in the safetensors header of model.safetensors",
-    ):
-        metadata.as_meta_tensors(["missing"])

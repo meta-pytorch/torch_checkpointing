@@ -17,7 +17,6 @@ from __future__ import annotations
 import io
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Collection
 
 import torch
 from torch.distributed.checkpoint._hf_utils import (
@@ -27,69 +26,40 @@ from torch.distributed.checkpoint._hf_utils import (
     SHAPE_KEY,
 )
 
-from .serialized_tensor_slice import (
-    ByteAddress,
-    contiguous_strides,
-    SerializedTensorSlice,
-)
 from .storage.base_storage import ReadArgs, Storage
 
 
 @dataclass(frozen=True)
 class SafetensorsFileMetadata:
     file_path: str
-    tensors: dict[str, SerializedTensorSlice]
-
-    def as_meta_tensors(self, fqns: Collection[str]) -> dict[str, torch.Tensor]:
-        """Represent selected entries as meta tensors carrying their file offsets."""
-        result: dict[str, torch.Tensor] = {}
-        for fqn in fqns:
-            serialized = self.tensors.get(fqn)
-            if serialized is None:
-                raise KeyError(
-                    f"{fqn!r} is not in the safetensors header of {self.file_path}"
-                )
-            tensor = torch.empty_strided(
-                serialized.slice_shape,
-                serialized.serialized_strides,
-                dtype=serialized.torch_dtype,
-                device="meta",
-            )
-            tensor.untyped_storage()._checkpoint_offset = (
-                serialized.byte_address.start_byte_offset
-            )
-            result[fqn] = tensor
-        return result
+    # Each tensor's shape and dtype as a meta tensor whose storage's
+    # ``_checkpoint_offset`` is where its bytes start; safetensors stores each
+    # tensor densely.
+    tensors: dict[str, torch.Tensor]
 
     @classmethod
     def from_file(
         cls,
         storage: Storage,
         file_path: str,
-        source_rank: int,
     ) -> "SafetensorsFileMetadata":
         with storage.stream_read(
             Path(file_path),
             ReadArgs(pre_read_full_file=False, direct_io=False),
         ) as stream:
-            return cls.from_stream(
-                stream,
-                file_path,
-                source_rank,
-            )
+            return cls.from_stream(stream, file_path)
 
     @classmethod
     def from_stream(
         cls,
         stream: io.RawIOBase,
         file_path: str,
-        source_rank: int,
     ) -> "SafetensorsFileMetadata":
         import safetensors.torch as safetensors_torch
 
         metadata, file_start_byte_offset = _get_safetensors_file_metadata(stream)
 
-        tensors: dict[str, SerializedTensorSlice] = {}
+        tensors: dict[str, torch.Tensor] = {}
         for fqn, tensor_metadata in metadata.items():
             if fqn == "__metadata__":
                 continue
@@ -102,21 +72,15 @@ class SafetensorsFileMetadata:
                     f"Safetensors file {file_path!r} has unsupported dtype "
                     f"{dtype!r} for {fqn!r}"
                 ) from e
-            local_shape = tuple(tensor_metadata[SHAPE_KEY])
-            tensors[fqn] = SerializedTensorSlice(
-                global_shape=None,
-                global_offsets=None,
-                local_offsets=(0,) * len(local_shape),
-                slice_shape=local_shape,
-                source_rank=source_rank,
-                torch_dtype=torch_dtype,
-                byte_address=ByteAddress(
-                    file_path=file_path,
-                    start_byte_offset=file_start_byte_offset + start,
-                    end_byte_offset=file_start_byte_offset + end,
-                ),
-                # safetensors always writes each tensor densely
-                serialized_strides=contiguous_strides(local_shape),
+            tensor = torch.empty(
+                tensor_metadata[SHAPE_KEY], dtype=torch_dtype, device="meta"
             )
+            if tensor.nbytes != end - start:
+                raise ValueError(
+                    f"Safetensors file {file_path!r} gives {fqn!r} {end - start} "
+                    f"bytes, but its shape and dtype take {tensor.nbytes}"
+                )
+            tensor.untyped_storage()._checkpoint_offset = file_start_byte_offset + start
+            tensors[fqn] = tensor
 
         return cls(file_path=file_path, tensors=tensors)

@@ -621,7 +621,6 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
                     self._copy_source_slices_with_offset_reads(
                         file_path,
                         layout_info,
-                        src_rank,
                         item_key,
                         plans_by_rank[src_rank],
                         target_tensors,
@@ -692,7 +691,6 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
         self,
         file_path: Path,
         layout_info: LayoutInfo,
-        source_rank: int,
         item_key: str,
         rank_plans: list[tuple[NestedPath, LoadPlan]],
         target_tensors: dict[NestedPath, torch.Tensor],
@@ -728,11 +726,9 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
             elif isinstance(serialization_format, SafetensorsSerialization):
                 if safetensors_header is None:
                     safetensors_header = SafetensorsFileMetadata.from_stream(
-                        stream,
-                        layout_info.file_path,
-                        source_rank,
+                        stream, layout_info.file_path
                     )
-                source_tensors = safetensors_header.as_meta_tensors(source_fqns)
+                source_tensors = safetensors_header.tensors
             else:
                 raise ValueError(
                     "Unsupported serialization format "

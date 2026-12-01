@@ -55,13 +55,18 @@ from ..logging_utils import EventLogger, EventType
 from ..metadata_serialization import TorchDistributedMetadataFormat
 from ..resharding_utils import get_fqn_from_nested_path
 from ..safetensors_metadata import SafetensorsFileMetadata
-from ..serialized_tensor_slice import ByteAddress, SerializedTensorSlice
 from ..storage.base_storage import ReadArgs, Storage, StorageConfig
 from ..storage.filesystem import LocalFileSystemStorageConfig
+from ..tensor_slice import TensorSlice
 from ..types import NestedPath
 from .metadata import HF_SAFETENSORS_INDEX_FILE_TEMPLATE
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+# A tensor as a rank serialized it, and where it goes in an output tensor: the
+# file it is in, the tensor as that file's header gives it (a meta tensor with
+# its shape, dtype and byte offset), and its place in the output.
+_SerializedTensor = tuple[str, torch.Tensor, TensorSlice]
 
 # Cap on concurrent readers. Reads block, so extra threads mainly hide
 # per-request latency rather than add bandwidth. Memory does not scale with this
@@ -349,7 +354,7 @@ def consolidate_hf_safetensors_checkpoint(
         )
         tensor_slices_by_index: dict[
             int,
-            dict[str, list[SerializedTensorSlice]],
+            dict[str, list[_SerializedTensor]],
         ] = {}
         for fqn, index in assigned_fqn_to_index_mapping.items():
             tensor_slices_by_index.setdefault(index, {})[fqn] = fqn_to_tensor_slices[
@@ -439,7 +444,6 @@ def _read_safetensors_file_metadata_by_rank(
         result[rank] = SafetensorsFileMetadata.from_file(
             storage=storage,
             file_path=file_path,
-            source_rank=rank,
         )
     return result
 
@@ -504,7 +508,7 @@ def _create_consolidation_process_group(
 def _write_and_finalize_consolidated_output_files(
     tensor_slices_by_index: dict[
         int,
-        dict[str, list[SerializedTensorSlice]],
+        dict[str, list[_SerializedTensor]],
     ],
     fqn_to_index_mapping: dict[str, int],
     fqn_to_num_bytes: dict[str, int],
@@ -555,8 +559,8 @@ def _build_fqn_to_tensor_slices(
     ],
     rank_to_layout_info: Mapping[int, LayoutInfo | None],
     file_metadata_by_rank: Mapping[int, SafetensorsFileMetadata],
-) -> dict[str, list[SerializedTensorSlice]]:
-    result: dict[str, list[SerializedTensorSlice]] = {}
+) -> dict[str, list[_SerializedTensor]]:
+    result: dict[str, list[_SerializedTensor]] = {}
     for nested_path, groups in sorted(
         nested_path_to_metadata.items(),
         key=lambda item: get_fqn_from_nested_path(item[0]),
@@ -582,11 +586,11 @@ def _resolve_distributed_tensor_slices(
     groups: list[GlobalObjectMetadata],
     rank_to_layout_info: Mapping[int, LayoutInfo | None],
     file_metadata_by_rank: Mapping[int, SafetensorsFileMetadata],
-) -> list[SerializedTensorSlice]:
+) -> list[_SerializedTensor]:
     fqn = get_fqn_from_nested_path(nested_path)
     _validate_sharding_metadata_groups(nested_path, groups)
     selected_slices: dict[
-        tuple[tuple[int, ...], tuple[int, ...]], SerializedTensorSlice
+        tuple[tuple[int, ...], tuple[int, ...]], _SerializedTensor
     ] = {}
     # Every region comes from one metadata group, so a tensor is never stitched
     # together from ranks that disagree about how it was sharded.
@@ -594,31 +598,24 @@ def _resolve_distributed_tensor_slices(
     sharding_metadata = group.sharding_metadata
     assert isinstance(sharding_metadata, DTensorShardingMetadata)
     for source_rank in sorted(group.ranks):
-        tensor_slice = _resolve_distributed_tensor_slice(
+        source = _resolve_distributed_tensor_slice(
             fqn=fqn,
             source_rank=source_rank,
             sharding_metadata=sharding_metadata,
             rank_to_layout_info=rank_to_layout_info,
             file_metadata_by_rank=file_metadata_by_rank,
         )
-        if tensor_slice is None:
+        if source is None:
             continue
-        global_offsets = tensor_slice.global_offsets
-        assert global_offsets is not None
-        slice_key = (global_offsets, tensor_slice.slice_shape)
-        selected_slices.setdefault(slice_key, tensor_slice)
+        _, _, tensor_slice = source
+        slice_key = (tensor_slice.global_offsets, tensor_slice.slice_shape)
+        selected_slices.setdefault(slice_key, source)
 
     if not selected_slices:
         raise ValueError(
             f"No written safetensors source slices found for metadata FQN {fqn!r}"
         )
-    return [
-        tensor_slice
-        for _, tensor_slice in sorted(
-            selected_slices.items(),
-            key=lambda item: (item[0][0], item[1].source_rank),
-        )
-    ]
+    return [source for _, source in sorted(selected_slices.items())]
 
 
 def _validate_sharding_metadata_groups(
@@ -662,7 +659,7 @@ def _resolve_distributed_tensor_slice(
     sharding_metadata: DTensorShardingMetadata,
     rank_to_layout_info: Mapping[int, LayoutInfo | None],
     file_metadata_by_rank: Mapping[int, SafetensorsFileMetadata],
-) -> SerializedTensorSlice | None:
+) -> _SerializedTensor | None:
     if source_rank not in rank_to_layout_info:
         raise ValueError(
             f"HF safetensors consolidation has no file layout for source rank {source_rank}"
@@ -671,7 +668,7 @@ def _resolve_distributed_tensor_slice(
         return None
     file_metadata = file_metadata_by_rank[source_rank]
     try:
-        written_slice = file_metadata.tensors[fqn]
+        written = file_metadata.tensors[fqn]
     except KeyError as e:
         raise ValueError(
             f"Safetensors file {file_metadata.file_path!r} for rank {source_rank} "
@@ -686,33 +683,40 @@ def _resolve_distributed_tensor_slice(
     expected_local_shape = tuple(local_shape)
     _validate_written_tensor(
         fqn=fqn,
-        tensor_slice=written_slice,
+        source_rank=source_rank,
+        written=written,
         expected_shape=expected_local_shape,
         expected_dtype=torch_dtype,
     )
-    return written_slice.with_global_layout(
-        global_shape=tuple(sharding_metadata.global_shape),
-        global_offsets=tuple(global_offsets),
+    return (
+        file_metadata.file_path,
+        written,
+        TensorSlice(
+            global_shape=tuple(sharding_metadata.global_shape),
+            global_offsets=tuple(global_offsets),
+            local_offsets=(0,) * len(expected_local_shape),
+            slice_shape=expected_local_shape,
+        ),
     )
 
 
 def _validate_written_tensor(
     fqn: str,
-    tensor_slice: SerializedTensorSlice,
+    source_rank: int,
+    written: torch.Tensor,
     expected_shape: tuple[int, ...],
     expected_dtype: torch.dtype,
 ) -> None:
-    rank = tensor_slice.source_rank
-    if tensor_slice.slice_shape != expected_shape:
+    if tuple(written.shape) != expected_shape:
         raise ValueError(
-            f"Cannot consolidate {fqn!r} from rank {rank}: safetensors shape "
-            f"{tensor_slice.slice_shape} does not match expected shape "
+            f"Cannot consolidate {fqn!r} from rank {source_rank}: safetensors shape "
+            f"{tuple(written.shape)} does not match expected shape "
             f"{expected_shape}"
         )
-    if tensor_slice.torch_dtype != expected_dtype:
+    if written.dtype != expected_dtype:
         raise ValueError(
-            f"Cannot consolidate {fqn!r} from rank {rank}: safetensors dtype "
-            f"{_to_safetensors_dtype(tensor_slice.torch_dtype, fqn)!r} does not match "
+            f"Cannot consolidate {fqn!r} from rank {source_rank}: safetensors dtype "
+            f"{_to_safetensors_dtype(written.dtype, fqn)!r} does not match "
             f"expected dtype {_to_safetensors_dtype(expected_dtype, fqn)!r}"
         )
 
@@ -814,18 +818,17 @@ def _validate_input_output_paths_are_disjoint(
 
 
 def _prepare_metadata(
-    tensor_slices_by_fqn: dict[str, list[SerializedTensorSlice]],
+    tensor_slices_by_fqn: dict[str, list[_SerializedTensor]],
 ) -> bytes:
     metadata = {}
     current_offset = 0
-    for fqn, tensor_slices in tensor_slices_by_fqn.items():
-        tensor_slice = tensor_slices[0]
+    for fqn, sources in tensor_slices_by_fqn.items():
+        _, written, tensor_slice = sources[0]
         global_shape = tensor_slice.global_shape
-        assert global_shape is not None
-        end_offset = current_offset + math.prod(global_shape) * tensor_slice.dtype_size
+        end_offset = current_offset + math.prod(global_shape) * written.element_size()
         metadata[fqn] = {
             SHAPE_KEY: list(global_shape),
-            DTYPE_KEY: _to_safetensors_dtype(tensor_slice.torch_dtype, fqn),
+            DTYPE_KEY: _to_safetensors_dtype(written.dtype, fqn),
             DATA_OFFSETS_KEY: [current_offset, end_offset],
         }
         current_offset = end_offset
@@ -838,7 +841,7 @@ def _prepare_metadata(
 def _write_assigned_output_files(
     tensor_slices_by_index: dict[
         int,
-        dict[str, list[SerializedTensorSlice]],
+        dict[str, list[_SerializedTensor]],
     ],
     output_file_by_index: dict[int, str],
     storage: Storage,
@@ -929,22 +932,19 @@ class _ReaderMemoryBudget:
             return self._exhausted_count
 
 
-def _tensor_memory_bytes(tensor_slices: list[SerializedTensorSlice]) -> int:
+def _tensor_memory_bytes(sources: list[_SerializedTensor]) -> int:
     """Peak bytes to consolidate one tensor.
 
     The output buffer, plus at most one staged source slice: slices are read one
     at a time and each is released before the next, so this is not multiplied by
     the slice count.
     """
-    tensor_slice = tensor_slices[0]
-    global_shape = tensor_slice.global_shape
-    assert global_shape is not None
-    full_tensor_bytes = math.prod(global_shape) * tensor_slice.dtype_size
+    full_tensor_bytes = _output_bytes(sources)
     largest_buffered_source_bytes = max(
         (
-            source_slice.byte_address.num_bytes
-            for source_slice in tensor_slices
-            if source_slice.contiguous_global_byte_range is None
+            written.nbytes
+            for _, written, tensor_slice in sources
+            if tensor_slice.contiguous_global_element_range is None
         ),
         default=0,
     )
@@ -953,7 +953,7 @@ def _tensor_memory_bytes(tensor_slices: list[SerializedTensorSlice]) -> int:
 
 def _process_output_file(
     output_file: str,
-    tensor_slices_by_fqn: dict[str, list[SerializedTensorSlice]],
+    tensor_slices_by_fqn: dict[str, list[_SerializedTensor]],
     storage: Storage,
     read_executor: concurrent.futures.ThreadPoolExecutor,
     reader_threads: int,
@@ -963,10 +963,8 @@ def _process_output_file(
     event_logger = EventLogger()
     metadata_bytes = _prepare_metadata(tensor_slices_by_fqn)
     total_tensor_bytes = 0
-    for tensor_slices in tensor_slices_by_fqn.values():
-        global_shape = tensor_slices[0].global_shape
-        assert global_shape is not None
-        total_tensor_bytes += math.prod(global_shape) * tensor_slices[0].dtype_size
+    for sources in tensor_slices_by_fqn.values():
+        total_tensor_bytes += _output_bytes(sources)
     _log_phase(
         event_logger,
         "output_shard.metadata",
@@ -1050,7 +1048,7 @@ def _process_output_file(
 
 
 def _read_full_tensors_in_order(
-    tensor_slices_by_fqn: Mapping[str, list[SerializedTensorSlice]],
+    tensor_slices_by_fqn: Mapping[str, list[_SerializedTensor]],
     storage: Storage,
     read_executor: concurrent.futures.ThreadPoolExecutor,
     reader_threads: int,
@@ -1102,15 +1100,16 @@ def _read_full_tensors_in_order(
             concurrent.futures.wait([future for future, _ in pending])
 
 
+def _output_bytes(sources: list[_SerializedTensor]) -> int:
+    """Bytes of the output tensor that ``sources`` fill."""
+    _, written, tensor_slice = sources[0]
+    return math.prod(tensor_slice.global_shape) * written.element_size()
+
+
 def _allocate_full_tensor(
-    tensor_slices: list[SerializedTensorSlice],
+    sources: list[_SerializedTensor],
 ) -> memoryview:
-    output_tensor_slice = tensor_slices[0]
-    global_shape = output_tensor_slice.global_shape
-    assert global_shape is not None
-    return memoryview(
-        bytearray(math.prod(global_shape) * output_tensor_slice.dtype_size)
-    )
+    return memoryview(bytearray(_output_bytes(sources)))
 
 
 class _ReaderHandles(threading.local):
@@ -1157,7 +1156,7 @@ def _reader_handle_pool() -> tuple[
 
 
 def _read_full_tensor(
-    tensor_slices: list[SerializedTensorSlice],
+    tensor_slices: list[_SerializedTensor],
     storage: Storage,
     handles: _ReaderHandles,
 ) -> memoryview:
@@ -1172,50 +1171,47 @@ def _read_full_tensor(
 
 
 def _read_full_tensor_into_from_storage(
-    tensor_slices: list[SerializedTensorSlice],
+    tensor_slices: list[_SerializedTensor],
     storage: Storage,
     full_tensor_mv: memoryview,
     handles: _ReaderHandles,
 ) -> None:
-    output_tensor_slice = tensor_slices[0]
-    output_global_shape = output_tensor_slice.global_shape
-    assert output_global_shape is not None
+    _, _, first_slice = tensor_slices[0]
+    output_global_shape = first_slice.global_shape
     if not output_global_shape:
         assert len(tensor_slices) == 1, (
             "Scalar tensors require exactly one source slice"
         )
-    for tensor_slice in tensor_slices:
-        byte_address = tensor_slice.byte_address
-        file_handle = handles.by_path.get(byte_address.file_path)
+    for file_path, written, tensor_slice in tensor_slices:
+        file_handle = handles.by_path.get(file_path)
         if file_handle is None:
             # Safetensors offsets and Python buffers are not guaranteed to
             # meet O_DIRECT alignment requirements.
             file_handle = storage.stream_read(
-                Path(byte_address.file_path),
+                Path(file_path),
                 ReadArgs(pre_read_full_file=False, direct_io=False),
             )
-            handles.by_path[byte_address.file_path] = file_handle
-        destination_range = tensor_slice.contiguous_global_byte_range
+            handles.by_path[file_path] = file_handle
+        destination_range = tensor_slice.contiguous_global_element_range
         if destination_range is not None:
-            start, end = destination_range
+            start, end = (index * written.element_size() for index in destination_range)
             _read_tensor_data_into(
                 file_handle,
-                byte_address,
+                file_path,
+                written,
                 full_tensor_mv[start:end],
             )
             continue
-        data_to_write = _read_tensor_data(
-            file_handle,
-            byte_address,
+        data_to_write = bytearray(written.nbytes)
+        _read_tensor_data_into(
+            file_handle, file_path, written, memoryview(data_to_write)
         )
-        global_offsets = tensor_slice.global_offsets
-        assert global_offsets is not None
         _write_sub_tensor_to_file_optimized(
             full_tensor_mv,
             data_to_write,
-            output_tensor_slice.dtype_size,
+            written.element_size(),
             list(output_global_shape),
-            list(global_offsets),
+            list(tensor_slice.global_offsets),
             list(tensor_slice.slice_shape),
         )
         del data_to_write
@@ -1223,33 +1219,25 @@ def _read_full_tensor_into_from_storage(
 
 def _read_tensor_data_into(
     f: Any,
-    byte_address: ByteAddress,
+    file_path: str,
+    written: torch.Tensor,
     destination: memoryview,
 ) -> None:
-    if destination.nbytes != byte_address.num_bytes:
+    """Read the bytes of ``written``, a tensor from ``file_path``'s header, into ``destination``."""
+    if destination.nbytes != written.nbytes:
         raise ValueError(
             f"Destination has {destination.nbytes} bytes but source tensor "
-            f"{byte_address.file_path!r} has {byte_address.num_bytes} bytes"
+            f"{file_path!r} has {written.nbytes} bytes"
         )
-    f.seek(byte_address.start_byte_offset)
+    f.seek(written.untyped_storage()._checkpoint_offset)
     bytes_read = 0
-    while bytes_read < byte_address.num_bytes:
+    while bytes_read < written.nbytes:
         read_size = f.readinto(destination[bytes_read:])
         if not read_size:
             raise EOFError(
-                f"Expected {byte_address.num_bytes} bytes from "
-                f"{byte_address.file_path!r}, got {bytes_read}"
+                f"Expected {written.nbytes} bytes from {file_path!r}, got {bytes_read}"
             )
         bytes_read += read_size
-
-
-def _read_tensor_data(
-    f: Any,
-    byte_address: ByteAddress,
-) -> bytearray:
-    data = bytearray(byte_address.num_bytes)
-    _read_tensor_data_into(f, byte_address, memoryview(data))
-    return data
 
 
 def _write_overall_hf_index_file(

@@ -48,19 +48,15 @@ from torch_checkpointing.hf.consolidation import (
     _atomic_stream_write,
     _process_output_file,
     _read_safetensors_file_metadata_by_rank,
-    _read_tensor_data,
+    _read_tensor_data_into,
     consolidate_hf_safetensors_checkpoint,
 )
 from torch_checkpointing.safetensors_metadata import SafetensorsFileMetadata
-from torch_checkpointing.serialized_tensor_slice import (
-    ByteAddress,
-    contiguous_strides,
-    SerializedTensorSlice,
-)
 from torch_checkpointing.storage.filesystem import (
     LocalFileSystemStorage,
     LocalFileSystemStorageConfig,
 )
+from torch_checkpointing.tensor_slice import TensorSlice
 from torch_checkpointing.types import NestedPath
 
 
@@ -79,25 +75,10 @@ def _layout(file_path: str) -> LayoutInfo:
 
 
 def _two_element_file_metadata(source_rank: int) -> SafetensorsFileMetadata:
-    file_path = f"model_{source_rank}.safetensors"
+    weight = torch.empty(2, dtype=torch.float32, device="meta")
+    weight.untyped_storage()._checkpoint_offset = 16
     return SafetensorsFileMetadata(
-        file_path=file_path,
-        tensors={
-            "weight": SerializedTensorSlice(
-                global_shape=None,
-                global_offsets=None,
-                local_offsets=(0,),
-                slice_shape=(2,),
-                source_rank=source_rank,
-                torch_dtype=torch.float32,
-                byte_address=ByteAddress(
-                    file_path=file_path,
-                    start_byte_offset=16,
-                    end_byte_offset=24,
-                ),
-                serialized_strides=contiguous_strides((2,)),
-            )
-        },
+        file_path=f"model_{source_rank}.safetensors", tensors={"weight": weight}
     )
 
 
@@ -415,34 +396,22 @@ def test_safetensors_file_metadata_reads_unresolved_file_header(
     file_metadata = SafetensorsFileMetadata.from_file(
         storage=storage,
         file_path=os.fspath(file_path),
-        source_rank=3,
     )
 
     assert file_metadata.file_path == os.fspath(file_path)
     assert set(file_metadata.tensors) == {"weight", "scale"}
     weight = file_metadata.tensors["weight"]
-    assert isinstance(weight, SerializedTensorSlice)
-    assert weight.source_rank == 3
-    assert weight.torch_dtype == torch.float32
-    assert weight.global_shape is None
-    assert weight.global_offsets is None
-    assert weight.local_offsets == (0, 0)
-    assert weight.slice_shape == (2, 3)
-    address = weight.byte_address
-    assert address.file_path == os.fspath(file_path)
-    assert address.start_byte_offset > 8
-    assert address.num_bytes == 6 * torch.empty((), dtype=torch.float32).element_size()
-
-    resolved_weight = weight.with_global_layout(
-        global_shape=(4, 3),
-        global_offsets=(2, 0),
+    assert weight.is_meta
+    assert weight.dtype == torch.float32
+    assert tuple(weight.shape) == (2, 3)
+    assert weight.nbytes == 6 * 4
+    with open(file_path, "rb") as f:
+        f.seek(weight.untyped_storage()._checkpoint_offset)
+        data = f.read(weight.nbytes)
+    torch.testing.assert_close(
+        torch.frombuffer(bytearray(data), dtype=torch.float32).view(2, 3),
+        torch.arange(6, dtype=torch.float32).reshape(2, 3),
     )
-    assert isinstance(resolved_weight, SerializedTensorSlice)
-    assert resolved_weight.source_rank == weight.source_rank
-    assert resolved_weight.torch_dtype == weight.torch_dtype
-    assert resolved_weight.byte_address == weight.byte_address
-    assert resolved_weight.local_offsets == weight.local_offsets
-    assert resolved_weight.slice_shape == weight.slice_shape
 
 
 def test_build_fqn_to_tensor_slices_selects_one_complete_metadata_group() -> None:
@@ -473,8 +442,14 @@ def test_build_fqn_to_tensor_slices_selects_one_complete_metadata_group() -> Non
         {rank: _two_element_file_metadata(rank) for rank in ranks},
     )["weight"]
 
-    assert {tensor_slice.source_rank for tensor_slice in result} == {0, 3}
-    assert [tensor_slice.global_offsets for tensor_slice in result] == [(0,), (2,)]
+    assert [file_path for file_path, _, _ in result] == [
+        "model_0.safetensors",
+        "model_3.safetensors",
+    ]
+    assert [tensor_slice.global_offsets for _, _, tensor_slice in result] == [
+        (0,),
+        (2,),
+    ]
 
 
 def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> None:
@@ -499,7 +474,6 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
         file_metadata_by_rank[rank] = SafetensorsFileMetadata.from_file(
             storage=storage,
             file_path=os.fspath(file_path),
-            source_rank=rank,
         )
 
     tensor_slices = consolidation_module._build_fqn_to_tensor_slices(
@@ -515,10 +489,17 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
     )["weight"]
 
     assert {
-        tensor_slice.source_rank: tensor_slice.global_offsets
-        for tensor_slice in tensor_slices
-    } == {0: (0, 0), 1: (4, 0), 2: (2, 0), 3: (6, 0)}
-    assert all(tensor_slice.slice_shape == (2, 2) for tensor_slice in tensor_slices)
+        file_path: tensor_slice.global_offsets
+        for file_path, _, tensor_slice in tensor_slices
+    } == {
+        file_metadata_by_rank[0].file_path: (0, 0),
+        file_metadata_by_rank[1].file_path: (4, 0),
+        file_metadata_by_rank[2].file_path: (2, 0),
+        file_metadata_by_rank[3].file_path: (6, 0),
+    }
+    assert all(
+        tensor_slice.slice_shape == (2, 2) for _, _, tensor_slice in tensor_slices
+    )
 
 
 def test_read_safetensors_file_metadata_by_rank_uses_only_declared_layouts(
@@ -538,7 +519,7 @@ def test_read_safetensors_file_metadata_by_rank_uses_only_declared_layouts(
 
     assert set(file_metadata_by_rank) == {3}
     assert file_metadata_by_rank[3].file_path == os.fspath(explicit_file)
-    assert file_metadata_by_rank[3].tensors["explicit"].source_rank == 3
+    assert set(file_metadata_by_rank[3].tensors) == {"explicit"}
 
 
 def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> None:
@@ -550,14 +531,16 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
         safetensors_save_file({"scalar": torch.tensor(source_rank)}, source_file)
     storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
     tensor_slices = [
-        SafetensorsFileMetadata.from_file(
-            storage=storage,
-            file_path=os.fspath(source_file),
-            source_rank=source_rank,
+        (
+            os.fspath(source_file),
+            SafetensorsFileMetadata.from_file(
+                storage=storage, file_path=os.fspath(source_file)
+            ).tensors["scalar"],
+            TensorSlice(
+                global_shape=(), global_offsets=(), local_offsets=(), slice_shape=()
+            ),
         )
-        .tensors["scalar"]
-        .with_global_layout((), ())
-        for source_rank, source_file in enumerate(source_files)
+        for source_file in source_files
     ]
 
     handles, register_handles, close_handles = (
@@ -585,100 +568,38 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
         close_handles()
 
 
+def _bytes_at(offset: int, num_bytes: int) -> torch.Tensor:
+    """A header entry for ``num_bytes`` bytes starting at ``offset``."""
+    tensor = torch.empty(num_bytes, dtype=torch.uint8, device="meta")
+    tensor.untyped_storage()._checkpoint_offset = offset
+    return tensor
+
+
 def test_read_tensor_data_handles_short_reads() -> None:
     class ShortReadBytesIO(io.BytesIO):
         def readinto(self, buffer) -> int:
             return super().readinto(buffer[:2])
 
     stream = ShortReadBytesIO(b"prefixpayloadsuffix")
-    address = ByteAddress(
-        file_path="checkpoint.safetensors",
-        start_byte_offset=6,
-        end_byte_offset=13,
+    destination = bytearray(7)
+
+    _read_tensor_data_into(
+        stream, "checkpoint.safetensors", _bytes_at(6, 7), memoryview(destination)
     )
 
-    assert bytes(_read_tensor_data(stream, address)) == b"payload"
+    assert bytes(destination) == b"payload"
 
 
 def test_read_tensor_data_rejects_truncated_input() -> None:
     stream = io.BytesIO(b"short")
-    address = ByteAddress(
-        file_path="checkpoint.safetensors",
-        start_byte_offset=0,
-        end_byte_offset=10,
-    )
 
     with pytest.raises(EOFError, match="Expected 10 bytes"):
-        _read_tensor_data(stream, address)
-
-
-@pytest.mark.parametrize(
-    (
-        "global_shape",
-        "global_offsets",
-        "local_shape",
-        "torch_dtype",
-        "expected",
-    ),
-    [
-        pytest.param((), (), (), torch.float32, (0, 4), id="scalar"),
-        pytest.param((0,), (0,), (0,), torch.float32, (0, 0), id="empty"),
-        pytest.param((10,), (4,), (3,), torch.float16, (8, 14), id="one_dimensional"),
-        pytest.param(
-            (4, 5), (1, 0), (2, 5), torch.float32, (20, 60), id="dim_zero_shard"
-        ),
-        pytest.param((4, 5), (0, 1), (4, 2), torch.float32, None, id="dim_one_shard"),
-        pytest.param((2, 3), (0, 0), (2, 3), torch.int8, (0, 6), id="replica"),
-        pytest.param((4, 5), (3, 0), (1, 5), torch.float64, (120, 160), id="tail_row"),
-        pytest.param(
-            (8, 4, 6),
-            (3, 0, 0),
-            (2, 4, 6),
-            torch.bfloat16,
-            (144, 240),
-            id="expert_slab",
-        ),
-        pytest.param(
-            (8, 4, 6),
-            (0, 1, 0),
-            (8, 2, 6),
-            torch.float32,
-            None,
-            id="input_dimension_shard",
-        ),
-        pytest.param(
-            (8, 4, 6),
-            (0, 0, 1),
-            (8, 4, 2),
-            torch.float32,
-            None,
-            id="output_dimension_shard",
-        ),
-    ],
-)
-def test_safetensors_tensor_slice_contiguous_global_byte_range(
-    global_shape: tuple[int, ...],
-    global_offsets: tuple[int, ...],
-    local_shape: tuple[int, ...],
-    torch_dtype: torch.dtype,
-    expected: tuple[int, int] | None,
-) -> None:
-    tensor_slice = SerializedTensorSlice(
-        global_shape=global_shape,
-        global_offsets=global_offsets,
-        local_offsets=(0,) * len(local_shape),
-        slice_shape=local_shape,
-        source_rank=0,
-        torch_dtype=torch_dtype,
-        byte_address=ByteAddress(
-            file_path="model.safetensors",
-            start_byte_offset=0,
-            end_byte_offset=0,
-        ),
-        serialized_strides=contiguous_strides(local_shape),
-    )
-
-    assert tensor_slice.contiguous_global_byte_range == expected
+        _read_tensor_data_into(
+            stream,
+            "checkpoint.safetensors",
+            _bytes_at(0, 10),
+            memoryview(bytearray(10)),
+        )
 
 
 def test_consolidate_hf_safetensors_reads_contiguous_slices_into_output_buffer(
@@ -699,16 +620,19 @@ def test_consolidate_hf_safetensors_reads_contiguous_slices_into_output_buffer(
     _write_metadata(checkpoint_path)
 
     with mock.patch(
-        "torch_checkpointing.hf.consolidation._read_tensor_data",
-        wraps=_read_tensor_data,
-    ) as read_tensor_data:
+        "torch_checkpointing.hf.consolidation._read_tensor_data_into",
+        wraps=_read_tensor_data_into,
+    ) as read_tensor_data_into:
         consolidate_hf_safetensors_checkpoint(
             os.fspath(checkpoint_path),
             fqn_to_index_mapping={"weight": 1},
             item_key="model",
         )
 
-    read_tensor_data.assert_not_called()
+    # Each shard is read into its part of the whole tensor's buffer.
+    assert [len(call.args[3].obj) for call in read_tensor_data_into.call_args_list] == [
+        full_weight.nbytes
+    ] * 2
 
     consolidated = safetensors_load_file(
         checkpoint_path / "model-00001-of-00001.safetensors"
@@ -727,7 +651,6 @@ def test_reader_handles_are_reused_across_tensors(tmp_path: Path) -> None:
     file_metadata = SafetensorsFileMetadata.from_file(
         storage=storage,
         file_path=os.fspath(source_file),
-        source_rank=0,
     )
     handles, register_handles, close_handles = (
         consolidation_module._reader_handle_pool()
@@ -740,11 +663,18 @@ def test_reader_handles_are_reused_across_tensors(tmp_path: Path) -> None:
     ) as stream_read:
         try:
             for fqn in ("a", "b"):
-                tensor_slice = file_metadata.tensors[fqn].with_global_layout(
-                    (2, 2), (0, 0)
+                source_slice = (
+                    file_metadata.file_path,
+                    file_metadata.tensors[fqn],
+                    TensorSlice(
+                        global_shape=(2, 2),
+                        global_offsets=(0, 0),
+                        local_offsets=(0, 0),
+                        slice_shape=(2, 2),
+                    ),
                 )
                 consolidation_module._read_full_tensor_into_from_storage(
-                    [tensor_slice],
+                    [source_slice],
                     storage,
                     memoryview(bytearray(2 * 2 * 4)),
                     handles,
@@ -903,16 +833,19 @@ def test_consolidate_hf_safetensors_buffers_noncontiguous_destination_slices(
     )
 
     with mock.patch(
-        "torch_checkpointing.hf.consolidation._read_tensor_data",
-        wraps=_read_tensor_data,
-    ) as read_tensor_data:
+        "torch_checkpointing.hf.consolidation._read_tensor_data_into",
+        wraps=_read_tensor_data_into,
+    ) as read_tensor_data_into:
         consolidate_hf_safetensors_checkpoint(
             os.fspath(checkpoint_path),
             fqn_to_index_mapping={"weight": 1},
             item_key="model",
         )
 
-    assert read_tensor_data.call_count == 2
+    # Each shard is staged in a buffer of its own size, then copied.
+    assert [len(call.args[3].obj) for call in read_tensor_data_into.call_args_list] == [
+        full_weight.nbytes // 2
+    ] * 2
     consolidated = safetensors_load_file(
         checkpoint_path / "model-00001-of-00001.safetensors"
     )

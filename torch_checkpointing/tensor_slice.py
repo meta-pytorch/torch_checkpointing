@@ -7,9 +7,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
-
-from typing_extensions import Self
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -20,16 +18,12 @@ class TensorSlice:
     ``global_offsets`` and ``local_offsets`` only choose where that region starts.
     """
 
-    global_shape: tuple[int, ...] | None
-    global_offsets: tuple[int, ...] | None
+    global_shape: tuple[int, ...]
+    global_offsets: tuple[int, ...]
     local_offsets: tuple[int, ...]
     slice_shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        assert (self.global_shape is None) == (self.global_offsets is None), (
-            "TensorSlice global shape and offsets must be both resolved or both "
-            "unresolved"
-        )
         ndim = len(self.local_offsets)
         assert len(self.slice_shape) == ndim, (
             "TensorSlice fields must have the same number of dimensions"
@@ -40,11 +34,6 @@ class TensorSlice:
         assert all(size >= 0 for size in self.slice_shape), (
             f"TensorSlice geometry must be nonnegative: {self.slice_shape=}"
         )
-        if not self.is_resolved:
-            return
-
-        assert self.global_shape is not None
-        assert self.global_offsets is not None
         assert len(self.global_shape) == len(self.global_offsets) == ndim, (
             "TensorSlice fields must have the same number of dimensions"
         )
@@ -63,24 +52,7 @@ class TensorSlice:
             )
 
     @property
-    def is_resolved(self) -> bool:
-        return self.global_shape is not None
-
-    def with_global_layout(
-        self,
-        global_shape: tuple[int, ...],
-        global_offsets: tuple[int, ...],
-    ) -> Self:
-        assert not self.is_resolved, "TensorSlice is already resolved"
-        return replace(
-            self,
-            global_shape=global_shape,
-            global_offsets=global_offsets,
-        )
-
-    @property
     def global_slice(self) -> tuple[tuple[int, int], ...]:
-        assert self.global_offsets is not None, "TensorSlice is unresolved"
         return tuple(
             (offset, offset + size)
             for offset, size in zip(self.global_offsets, self.slice_shape)
@@ -95,8 +67,6 @@ class TensorSlice:
 
     @property
     def contiguous_global_element_range(self) -> tuple[int, int] | None:
-        assert self.global_shape is not None, "TensorSlice is unresolved"
-        assert self.global_offsets is not None, "TensorSlice is unresolved"
         num_elements = math.prod(self.slice_shape)
         if num_elements == 0:
             return (0, 0)
