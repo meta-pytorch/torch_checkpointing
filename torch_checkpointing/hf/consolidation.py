@@ -825,7 +825,7 @@ def _prepare_metadata(
     for fqn, sources in tensor_slices_by_fqn.items():
         _, written, tensor_slice = sources[0]
         global_shape = tensor_slice.global_shape
-        end_offset = current_offset + math.prod(global_shape) * written.element_size()
+        end_offset = current_offset + _output_bytes(sources)
         metadata[fqn] = {
             SHAPE_KEY: list(global_shape),
             DTYPE_KEY: _to_safetensors_dtype(written.dtype, fqn),
@@ -1103,13 +1103,9 @@ def _read_full_tensors_in_order(
 def _output_bytes(sources: list[_SerializedTensor]) -> int:
     """Bytes of the output tensor that ``sources`` fill."""
     _, written, tensor_slice = sources[0]
-    return math.prod(tensor_slice.global_shape) * written.element_size()
-
-
-def _allocate_full_tensor(
-    sources: list[_SerializedTensor],
-) -> memoryview:
-    return memoryview(bytearray(_output_bytes(sources)))
+    return torch.empty(
+        tensor_slice.global_shape, dtype=written.dtype, device="meta"
+    ).nbytes
 
 
 class _ReaderHandles(threading.local):
@@ -1160,7 +1156,7 @@ def _read_full_tensor(
     storage: Storage,
     handles: _ReaderHandles,
 ) -> memoryview:
-    full_tensor_mv = _allocate_full_tensor(tensor_slices)
+    full_tensor_mv = memoryview(bytearray(_output_bytes(tensor_slices)))
     _read_full_tensor_into_from_storage(
         tensor_slices,
         storage,
