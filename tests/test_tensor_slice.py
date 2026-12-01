@@ -35,7 +35,7 @@ def test_tensor_slice_rejects_mismatched_dimensions(
     local_offsets: tuple[int, ...],
     slice_shape: tuple[int, ...],
 ) -> None:
-    with pytest.raises(AssertionError, match="same number of dimensions"):
+    with pytest.raises(ValueError, match=r"zip\(\) argument \d is (shorter|longer)"):
         TensorSlice(
             global_shape=(2,),
             global_offsets=global_offsets,

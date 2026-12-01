@@ -24,19 +24,13 @@ class TensorSlice:
     slice_shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        ndim = len(self.local_offsets)
-        assert (
-            len(self.slice_shape)
-            == len(self.global_shape)
-            == len(self.global_offsets)
-            == ndim
-        ), "TensorSlice fields must have the same number of dimensions"
         for dimension, (offset, local_offset, size, global_size) in enumerate(
             zip(
                 self.global_offsets,
                 self.local_offsets,
                 self.slice_shape,
                 self.global_shape,
+                strict=True,
             )
         ):
             assert (
