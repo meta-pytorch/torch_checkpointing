@@ -588,14 +588,29 @@ global rank IDs, and optional dim names), and a tuple of `placements`
 (`ShardSpec(dim=...)`, `StridedShardSpec(dim=..., split_factor=...)`, or
 `ReplicateSpec()`). Its `equivalent_ranks` returns the mesh's flattened rank IDs
 (`mesh_spec.mesh_data`), which is what enables the metadata compaction described
-above. Resharding decomposes a strided placement into contiguous local-to-global
-slices and emits one `LoadPlan` for each overlapping source and target region.
-This preserves disjoint layouts such as a packed local tensor whose elements map
-to nonadjacent global indices.
+above.
 
-Its `generate_load_plans` computes, for the current rank's target shard, which
-source ranks' shards overlap it, and emits a `LoadPlan` for each overlapping
-chunk. It reads no data:
+Planning describes each rank's local tensor as its chunks of the global tensor:
+rectangles whose indices are consecutive along every dim, in the global tensor and
+in the local tensor, each a `TensorSlice` with a global offset, a local offset and
+a shape. With `ShardSpec` and `ReplicateSpec` placements, every rank's local tensor
+is one chunk, unless it is empty. A `StridedShardSpec` can leave a rank holding several chunks that are not adjacent
+in the global tensor. For example, a tensor of shape `(8, 2)` with placements
+`(StridedShardSpec(dim=0, split_factor=2), ReplicateSpec())` on a 2 x 2 mesh gives
+rank 0 global rows 0, 1 and 4, 5, at local rows 0, 1 and 2, 3: two chunks.
+`(StridedShardSpec(dim=0, split_factor=2), ShardSpec(dim=0))`, as FSDP combined
+with tensor parallelism uses, gives each rank one chunk. As in
+`CheckpointableTensorResharder`, chunks are used as the placements give them and
+not merged, even where adjacent ones form one rectangle (a `StridedShardSpec` on a
+mesh dim of size 1, say); that costs a few extra `LoadPlan`s for the same data.
+`compute_local_shard_info`, which describes a rank's local tensor by one global
+offset, accepts several chunks only when one offset describes them, and raises
+otherwise.
+
+Its `generate_load_plans` intersects every chunk of each source rank with every
+chunk of the current rank's target, and emits one `LoadPlan` per overlap, with
+offsets in each side's local tensor. Source ranks holding the same chunks
+(replicas) are planned once. It reads no data:
 
 ```python
 def generate_load_plans(

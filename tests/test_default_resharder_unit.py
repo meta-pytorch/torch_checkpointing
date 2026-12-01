@@ -4,7 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import itertools
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -17,12 +19,15 @@ import pytest
 import torch
 import torch_checkpointing
 from safetensors.torch import save_file
+from torch.distributed.tensor._utils import _compute_local_shape_and_global_offset
 from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
     SafetensorsSerialization,
     TorchSerialization,
 )
 from torch_checkpointing.default_resharder import (
+    _local_chunks,
+    _to_dtensor_placements,
     _world_mesh_spec,
     compute_local_shard_info,
     DefaultResharder,
@@ -37,12 +42,18 @@ from torch_checkpointing.dtensor_metadata import (
     get_device_mesh_spec,
     ReplicateSpec,
     ShardSpec,
+    StridedShardSpec,
 )
 from torch_checkpointing.resharding import LoadPlan
+from torch_checkpointing.resharding_utils import (
+    convert_nested_path_dict_to_fqn,
+    deduplicate_source_chunks,
+)
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
+from torch_checkpointing.tensor_slice import TensorSlice
 from torch_checkpointing.types import NestedPath
 
-from .resharding_test_utils import plan_and_execute
+from .resharding_test_utils import dtensor_local_shard, plan_and_execute
 
 
 def test_import_does_not_require_safetensors() -> None:
@@ -398,3 +409,346 @@ def test_load_reshards_safetensors_shards_described_by_native_metadata(
 
     assert missing == []
     torch.testing.assert_close(target["weight"], whole)
+
+
+SS = StridedShardSpec
+S = ShardSpec
+R = ReplicateSpec
+
+# (global_shape, mesh_shape, placements): lone, nested and multi-dim
+# StridedShard, StridedShard with Replicate, FSDP + TP, uneven and empty shards.
+STRIDED_SHARDING_CASES = [
+    ((6, 4), (2,), (SS(0, 3),)),
+    ((12, 5), (2,), (SS(0, 3),)),
+    ((7, 3), (2,), (SS(0, 2),)),
+    ((5, 2), (4,), (SS(0, 2),)),
+    ((3, 2), (4,), (S(0),)),
+    ((8, 2), (2, 2), (SS(0, 2), R())),
+    ((16, 2), (2, 2), (SS(0, 2), S(0))),
+    ((10, 3), (2, 2), (SS(0, 2), S(0))),
+    ((24, 6), (2, 3), (S(0), SS(0, 2))),
+    ((12, 12), (2, 2), (SS(0, 3), SS(1, 2))),
+    ((8, 9), (2, 3), (S(1), SS(0, 2))),
+    ((4, 18), (2, 3), (R(), SS(1, 3))),
+    ((2, 3), (2, 2), (SS(0, 2), SS(0, 2))),
+    ((0, 3), (2,), (SS(0, 2),)),
+    ((8, 2), (1,), (SS(0, 2),)),
+    ((8, 2), (2, 1), (S(0), SS(0, 2))),
+]
+
+
+def _sharding(
+    global_shape: tuple[int, ...],
+    mesh_shape: tuple[int, ...],
+    placements: tuple[ShardSpec | StridedShardSpec | ReplicateSpec, ...],
+) -> DTensorShardingMetadata:
+    """Metadata for a tensor laid out on a mesh of ranks 0 to N - 1."""
+    return DTensorShardingMetadata(
+        global_shape=global_shape,
+        dtype="torch.float32",
+        stride=tuple(torch.empty(global_shape).stride()),
+        mesh_spec=get_device_mesh_spec(
+            device_type="cpu",
+            mesh_shape=mesh_shape,
+            mesh_data=tuple(range(math.prod(mesh_shape))),
+        ),
+        placements=placements,
+    )
+
+
+def _local_tensor(
+    full: torch.Tensor, metadata: DTensorShardingMetadata, rank: int
+) -> torch.Tensor:
+    """The rank's local tensor, as DTensor splits it placement by placement."""
+    coordinate = metadata.mesh_spec.get_coordinate(rank)
+    assert coordinate is not None
+    return dtensor_local_shard(
+        full,
+        metadata.mesh_spec.mesh_shape,
+        coordinate,
+        _to_dtensor_placements(metadata),
+    )
+
+
+def _region(offsets: tuple[int, ...], sizes: tuple[int, ...]) -> tuple[slice, ...]:
+    return tuple(slice(o, o + n) for o, n in zip(offsets, sizes))
+
+
+@pytest.mark.parametrize(
+    ("global_shape", "mesh_shape", "placements"), STRIDED_SHARDING_CASES
+)
+def test_local_chunks_rebuild_the_local_tensor(
+    global_shape: tuple[int, ...],
+    mesh_shape: tuple[int, ...],
+    placements: tuple[ShardSpec | StridedShardSpec | ReplicateSpec, ...],
+) -> None:
+    metadata = _sharding(global_shape, mesh_shape, placements)
+    full = torch.arange(math.prod(global_shape)).view(global_shape)
+    for rank in range(math.prod(mesh_shape)):
+        expected = _local_tensor(full, metadata, rank)
+        actual = torch.full_like(expected, -1)
+        for chunk in _local_chunks(metadata, rank):
+            assert chunk.global_shape == global_shape
+            assert 0 not in chunk.slice_shape
+            local = _region(chunk.local_offsets, chunk.slice_shape)
+            # Each element of the local tensor is in exactly one chunk.
+            assert (actual[local] == -1).all(), f"rank {rank}"
+            actual[local] = full[_region(chunk.global_offsets, chunk.slice_shape)]
+        assert torch.equal(actual, expected), f"rank {rank}"
+
+
+def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
+    # Rank 0 holds global rows 0, 1 and 4, 5, at local rows 0, 1 and 2, 3.
+    chunks = _local_chunks(_sharding((8, 2), (2, 2), (SS(0, 2), R())), 0)
+    assert chunks == (
+        TensorSlice(
+            global_shape=(8, 2),
+            global_offsets=(0, 0),
+            local_offsets=(0, 0),
+            slice_shape=(2, 2),
+        ),
+        TensorSlice(
+            global_shape=(8, 2),
+            global_offsets=(4, 0),
+            local_offsets=(2, 0),
+            slice_shape=(2, 2),
+        ),
+    )
+
+
+# Each chunk is (global_offsets, local_offsets, slice_shape).
+@pytest.mark.parametrize(
+    ("mesh_shape", "placements", "rank", "chunks", "shard_info"),
+    [
+        # Global rows 0-3 and 4-7 at local rows 0-3 and 4-7.
+        (
+            (1,),
+            (SS(0, 2),),
+            0,
+            (((0, 0), (0, 0), (4, 2)), ((4, 0), (4, 0), (4, 2))),
+            ((8, 2), (0, 0)),
+        ),
+        # Global rows 4-5 and 6-7 at local rows 0-1 and 2-3.
+        (
+            (2, 1),
+            (S(0), SS(0, 2)),
+            1,
+            (((4, 0), (0, 0), (2, 2)), ((6, 0), (2, 0), (2, 2))),
+            ((4, 2), (4, 0)),
+        ),
+    ],
+)
+def test_compute_local_shard_info_accepts_chunks_that_one_offset_describes(
+    mesh_shape: tuple[int, ...],
+    placements: tuple[ShardSpec | StridedShardSpec, ...],
+    rank: int,
+    chunks: tuple[tuple[tuple[int, ...], ...], ...],
+    shard_info: tuple[tuple[int, ...], tuple[int, ...]],
+) -> None:
+    metadata = _sharding((8, 2), mesh_shape, placements)
+    # Planning keeps the chunks as the placements give them.
+    assert _local_chunks(metadata, rank) == tuple(
+        TensorSlice((8, 2), *chunk) for chunk in chunks
+    )
+    assert compute_local_shard_info(metadata, rank) == shard_info
+
+
+def test_compute_local_shard_info_rejects_several_chunks() -> None:
+    with pytest.raises(ValueError, match="holds 3 separate chunks"):
+        compute_local_shard_info(_sharding((6, 4), (2,), (SS(0, 3),)), 0)
+
+
+def _plan(
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+    target_sharding: DTensorShardingMetadata,
+    source_sharding: DTensorShardingMetadata,
+) -> tuple[dict[NestedPath, list[LoadPlan]], list[NestedPath]]:
+    """Plan loading ``source_sharding``'s checkpoint of ``("weight",)`` as ``rank``."""
+    source_ranks = tuple(range(math.prod(source_sharding.mesh_spec.mesh_shape)))
+    source = DistributedItemMetadata(
+        nested_path_to_metadata={
+            ("weight",): [
+                GlobalObjectMetadata(
+                    sharding_metadata=source_sharding, ranks=source_ranks
+                )
+            ]
+        },
+        rank_to_layout_info=dict.fromkeys(source_ranks),
+    )
+    monkeypatch.setattr(
+        "torch_checkpointing.default_resharder.dist.is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        "torch_checkpointing.default_resharder.dist.get_rank", lambda: rank
+    )
+    return DefaultResharder()._plan_from_metadata(
+        {("weight",): target_sharding}, source
+    )
+
+
+# (mesh_shape, placements) on 4 ranks.
+_LAYOUTS_ON_4_RANKS = {
+    "strided3": ((4,), (SS(0, 3),)),
+    "strided2_replicate": ((2, 2), (SS(0, 2), R())),
+    "strided2_shard": ((2, 2), (SS(0, 2), S(0))),
+    # The StridedShard is on a mesh dim of size 1: two adjacent chunks per rank.
+    "shard_strided2_size1": ((4, 1), (S(0), SS(0, 2))),
+    "shard": ((4,), (S(0),)),
+    "replicate": ((4,), (R(),)),
+}
+
+
+@pytest.mark.parametrize("global_shape", [(24, 4), (26, 3)], ids=["even", "uneven"])
+@pytest.mark.parametrize(
+    ("source_layout", "target_layout"),
+    [
+        ("strided3", "replicate"),
+        ("strided3", "shard"),
+        ("replicate", "strided3"),
+        ("shard", "strided3"),
+        ("strided2_replicate", "strided3"),
+        ("strided3", "strided2_replicate"),
+        ("strided2_replicate", "shard"),
+        ("shard", "strided2_replicate"),
+        ("strided2_replicate", "replicate"),
+        ("replicate", "strided2_replicate"),
+        ("strided2_replicate", "strided2_shard"),
+        ("strided2_shard", "strided2_replicate"),
+        ("strided2_shard", "strided3"),
+        ("strided3", "strided2_shard"),
+        ("shard_strided2_size1", "strided3"),
+        ("strided2_replicate", "shard_strided2_size1"),
+    ],
+)
+def test_load_plans_rebuild_strided_shard_local_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+    global_shape: tuple[int, ...],
+    source_layout: str,
+    target_layout: str,
+) -> None:
+    full = torch.arange(math.prod(global_shape)).view(global_shape)
+    source_sharding = _sharding(global_shape, *_LAYOUTS_ON_4_RANKS[source_layout])
+    target_sharding = _sharding(global_shape, *_LAYOUTS_ON_4_RANKS[target_layout])
+    for rank in range(4):
+        plans, non_reshardable = _plan(
+            monkeypatch, rank, target_sharding, source_sharding
+        )
+        assert non_reshardable == []
+
+        expected = _local_tensor(full, target_sharding, rank)
+        actual = torch.full_like(expected, -1)
+        for plan in plans[("weight",)]:
+            assert plan.sizes == plan.src_sizes
+            src = _local_tensor(full, source_sharding, plan.src_rank)
+            target_region = _region(plan.offsets, plan.sizes)
+            assert (actual[target_region] == -1).all(), f"rank {rank}"
+            actual[target_region] = src[_region(plan.src_offsets, plan.src_sizes)]
+        assert torch.equal(actual, expected), f"rank {rank}"
+
+
+def _single_offset_plans(
+    rank: int,
+    target_sharding: DTensorShardingMetadata,
+    source_sharding: DTensorShardingMetadata,
+) -> list[LoadPlan]:
+    """The plans of the single-offset algorithm, which describes each local
+    tensor by its shape and global offset. It is right for placements without a
+    StridedShard, whose local tensors are one chunk each."""
+
+    def shard_info(
+        metadata: DTensorShardingMetadata, rank: int
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        coordinate = metadata.mesh_spec.get_coordinate(rank)
+        assert coordinate is not None
+        local_shape, global_offset = _compute_local_shape_and_global_offset(
+            torch.Size(metadata.global_shape),
+            metadata.mesh_spec.mesh_shape,
+            list(coordinate),
+            _to_dtensor_placements(metadata),
+        )
+        return tuple(local_shape), tuple(global_offset)
+
+    target_shape, target_offset = shard_info(target_sharding, rank)
+    plans: list[LoadPlan] = []
+    seen: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+    for src_rank in range(math.prod(source_sharding.mesh_spec.mesh_shape)):
+        src_shape, src_offset = shard_info(source_sharding, src_rank)
+        if (src_offset, src_shape) in seen:
+            continue
+        seen.add((src_offset, src_shape))
+        starts = [max(a, b) for a, b in zip(src_offset, target_offset)]
+        stops = [
+            min(a + m, b + n)
+            for a, m, b, n in zip(src_offset, src_shape, target_offset, target_shape)
+        ]
+        if any(start >= stop for start, stop in zip(starts, stops)):
+            continue
+        sizes = tuple(stop - start for start, stop in zip(starts, stops))
+        plans.append(
+            LoadPlan(
+                offsets=tuple(s - o for s, o in zip(starts, target_offset)),
+                sizes=sizes,
+                src_rank=src_rank,
+                src_fqn="weight",
+                src_offsets=tuple(s - o for s, o in zip(starts, src_offset)),
+                src_sizes=sizes,
+                transpose_dims=(),
+            )
+        )
+    if not plans:
+        return []
+    fqn_plans, _ = convert_nested_path_dict_to_fqn({("weight",): plans})
+    return deduplicate_source_chunks(fqn_plans)[0]["weight"]
+
+
+# (global_shape, mesh_shape, placements) without a StridedShard: 1-D and 2-D
+# meshes, even, uneven and empty shards.
+_UNSTRIDED_LAYOUTS = [
+    ((8, 6), (4,), (S(0),)),
+    ((8, 6), (4,), (S(1),)),
+    ((8, 6), (4,), (R(),)),
+    ((8, 6), (2, 2), (S(0), S(1))),
+    ((8, 6), (2, 2), (S(0), S(0))),
+    ((8, 6), (2, 3), (R(), S(1))),
+    ((8, 6), (3, 2), (S(1), R())),
+    ((7, 5), (4,), (S(0),)),
+    ((7, 5), (2, 3), (S(0), S(1))),
+    ((7, 5), (3, 2), (S(1), S(0))),
+    ((3, 5), (4,), (S(0),)),
+    ((3, 5), (2, 3), (S(0), S(0))),
+    ((0, 5), (4,), (S(0),)),
+]
+
+
+def _layout_id(layout: tuple[tuple[int, ...], tuple[int, ...], tuple[Any, ...]]) -> str:
+    global_shape, mesh_shape, placements = layout
+    return "-".join(
+        (
+            "x".join(map(str, global_shape)),
+            "x".join(map(str, mesh_shape)),
+            "".join(map(str, placements)),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_layout", "target_layout"),
+    [
+        pytest.param(source, target, id=f"{_layout_id(source)}_to_{_layout_id(target)}")
+        for source, target in itertools.product(_UNSTRIDED_LAYOUTS, repeat=2)
+        if source[0] == target[0]
+    ],
+)
+def test_load_plans_without_strided_shard_match_single_offset_plans(
+    monkeypatch: pytest.MonkeyPatch,
+    source_layout: tuple[tuple[int, ...], tuple[int, ...], tuple[Any, ...]],
+    target_layout: tuple[tuple[int, ...], tuple[int, ...], tuple[Any, ...]],
+) -> None:
+    source_sharding = _sharding(*source_layout)
+    target_sharding = _sharding(*target_layout)
+    for rank in range(math.prod(target_sharding.mesh_spec.mesh_shape)):
+        plans, _ = _plan(monkeypatch, rank, target_sharding, source_sharding)
+        assert plans.get(("weight",), []) == _single_offset_plans(
+            rank, target_sharding, source_sharding
+        ), f"rank {rank}"

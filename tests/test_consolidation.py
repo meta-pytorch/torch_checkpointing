@@ -502,6 +502,52 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
     )
 
 
+def test_consolidate_hf_safetensors_strided_shard_on_a_one_rank_mesh(
+    tmp_path: Path,
+) -> None:
+    """A StridedShard on a mesh dim of size 1 splits the local tensor into chunks
+    that together are the whole tensor, which one offset describes."""
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    full_weight = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    safetensors_save_file(
+        {"weight": full_weight}, checkpoint_path / "model_0.safetensors"
+    )
+    sharding_metadata = DTensorShardingMetadata(
+        global_shape=(8, 2),
+        dtype=str(torch.float32),
+        stride=(2, 1),
+        mesh_spec=get_device_mesh_spec(
+            device_type="cpu", mesh_shape=(1,), mesh_data=(0,)
+        ),
+        placements=(StridedShardSpec(dim=0, split_factor=2),),
+    )
+    metadata = DistributedMetadata(
+        metadata={
+            "model": DistributedItemMetadata(
+                nested_path_to_metadata={
+                    ("weight",): [
+                        GlobalObjectMetadata(
+                            sharding_metadata=sharding_metadata, ranks=(0,)
+                        )
+                    ]
+                },
+                rank_to_layout_info={0: _layout("model_0.safetensors")},
+            )
+        },
+        world_size=1,
+    )
+    with open(checkpoint_path / "metadata.pkl", "wb") as f:
+        pickle.dump(metadata.to_dict(), f)
+
+    consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path), item_key="model")
+
+    consolidated = safetensors_load_file(
+        checkpoint_path / "model-00001-of-00001.safetensors"
+    )
+    torch.testing.assert_close(consolidated["weight"], full_weight, rtol=0, atol=0)
+
+
 def test_read_safetensors_file_metadata_by_rank_uses_only_declared_layouts(
     tmp_path: Path,
 ) -> None:
