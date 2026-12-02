@@ -32,6 +32,7 @@ from .checkpointable_tensor_metadata import CheckpointableTensorShardingMetadata
 from .distributed_metadata import DistributedItemMetadata, ShardingMetadata
 from .resharding import LoadPlan, Resharder, ReshardingInfo
 from .resharding_utils import get_fqn_from_nested_path
+from .tensor_chunk import TensorSlice
 from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
 
@@ -39,20 +40,20 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 __all__ = ["CheckpointableTensorResharder"]
 
-# A block of a global tensor: the indices [start, stop) along each dimension.
-_Box = tuple[tuple[int, int], ...]
-# A saved shard: the rank to read it from, its block of the global tensor, and
-# where that block starts in the rank's saved local tensor.
-_SourceShard = tuple[int, _Box, tuple[int, ...]]
+# A saved shard: the rank to read it from, its slice of the global tensor, and
+# where that slice starts in the rank's saved local tensor.
+_SourceShard = tuple[int, TensorSlice, tuple[int, ...]]
 
 
 def _shards(
     metadata: CheckpointableTensorShardingMetadata,
-) -> list[tuple[_Box, tuple[int, ...]]]:
-    """Each non-empty shard's block of the global tensor and its local offset."""
+) -> list[tuple[TensorSlice, tuple[int, ...]]]:
+    """Each non-empty shard's slice of the global tensor and its local offset."""
     return [
         (
-            tuple((start, start + size) for start, size in zip(global_offset, sizes)),
+            tuple(
+                slice(start, start + size) for start, size in zip(global_offset, sizes)
+            ),
             local_offset,
         )
         for global_offset, local_offset, sizes in zip(
@@ -62,41 +63,58 @@ def _shards(
     ]
 
 
-def _intersect(a: _Box, b: _Box) -> _Box | None:
-    """The block that ``a`` and ``b`` share, or None if they do not overlap."""
-    box = tuple((max(a0, b0), min(a1, b1)) for (a0, a1), (b0, b1) in zip(a, b))
-    return box if all(start < stop for start, stop in box) else None
+def _intersect(a: TensorSlice, b: TensorSlice) -> TensorSlice | None:
+    """The slice that ``a`` and ``b`` share, or None if they do not overlap."""
+    overlap = tuple(
+        slice(max(x.start, y.start), min(x.stop, y.stop)) for x, y in zip(a, b)
+    )
+    return overlap if all(s.start < s.stop for s in overlap) else None
 
 
-def _subtract(box: _Box, cut: _Box) -> list[_Box]:
-    """Disjoint blocks covering the part of ``box`` outside ``cut``, which overlaps it."""
-    pieces: list[_Box] = []
-    rest = list(box)
-    for dim, ((start, stop), (cut_start, cut_stop)) in enumerate(zip(box, cut)):
-        if start < cut_start:
-            pieces.append((*rest[:dim], (start, cut_start), *rest[dim + 1 :]))
-        if cut_stop < stop:
-            pieces.append((*rest[:dim], (cut_stop, stop), *rest[dim + 1 :]))
-        rest[dim] = (max(start, cut_start), min(stop, cut_stop))
+def _replace_dim(tensor_slice: TensorSlice, dim: int, dim_slice: slice) -> TensorSlice:
+    """``tensor_slice`` with its slice along ``dim`` replaced by ``dim_slice``."""
+    return (*tensor_slice[:dim], dim_slice, *tensor_slice[dim + 1 :])
+
+
+def _subtract(tensor_slice: TensorSlice, cut: TensorSlice) -> list[TensorSlice]:
+    """Disjoint slices covering the part of ``tensor_slice`` outside ``cut``, which overlaps it.
+
+    Along each dimension in turn, the remainder of ``tensor_slice`` gives up its
+    part before ``cut`` and its part after ``cut`` as pieces, then narrows to
+    where it meets ``cut``.
+    """
+    pieces: list[TensorSlice] = []
+    remainder = tensor_slice
+    for dim, (dim_range, cut_range) in enumerate(zip(tensor_slice, cut)):
+        before = slice(dim_range.start, cut_range.start)
+        after = slice(cut_range.stop, dim_range.stop)
+        if before.start < before.stop:
+            pieces.append(_replace_dim(remainder, dim, before))
+        if after.start < after.stop:
+            pieces.append(_replace_dim(remainder, dim, after))
+        inside = slice(
+            max(dim_range.start, cut_range.start), min(dim_range.stop, cut_range.stop)
+        )
+        remainder = _replace_dim(remainder, dim, inside)
     return pieces
 
 
 def _to_local(
-    starts: tuple[int, ...], box: _Box, local_offset: tuple[int, ...]
+    starts: tuple[int, ...], global_slice: TensorSlice, local_offset: tuple[int, ...]
 ) -> tuple[int, ...]:
     """Where global indices ``starts`` are in the local tensor of a shard.
 
-    The shard holds ``box`` of the global tensor, from ``local_offset`` on.
+    The shard holds ``global_slice`` of the global tensor, from ``local_offset`` on.
     """
     return tuple(
-        start - box_start + offset
-        for start, (box_start, _), offset in zip(starts, box, local_offset)
+        start - dim_range.start + offset
+        for start, dim_range, offset in zip(starts, global_slice, local_offset)
     )
 
 
 def _plan_shard(
     fqn: str,
-    target_box: _Box,
+    target_slice: TensorSlice,
     target_offset: tuple[int, ...],
     sources: list[_SourceShard],
 ) -> list[LoadPlan] | None:
@@ -107,34 +125,34 @@ def _plan_shard(
     is read once, but the plans need not be the fewest. When along each
     dimension any two saved shards are equal or disjoint, as for a ``DTensor``'s
     shards, the part of each saved shard inside the target falls within one
-    remaining block, so each saved shard the target needs gets exactly one plan.
+    remaining slice, so each saved shard the target needs gets exactly one plan.
     Saved shards that overlap partly can split the remainder into more plans
     than needed: more, smaller reads of the same bytes. Finding the fewest plans
     in general is a set cover problem, not worth solving unless such layouts
     turn out to matter.
     """
     plans: list[LoadPlan] = []
-    uncovered = [target_box]
-    for rank, source_box, source_offset in sources:
-        remaining: list[_Box] = []
-        for box in uncovered:
-            overlap = _intersect(box, source_box)
+    uncovered = [target_slice]
+    for rank, source_slice, source_offset in sources:
+        remaining: list[TensorSlice] = []
+        for uncovered_slice in uncovered:
+            overlap = _intersect(uncovered_slice, source_slice)
             if overlap is None:
-                remaining.append(box)
+                remaining.append(uncovered_slice)
                 continue
-            starts = tuple(start for start, _ in overlap)
-            sizes = tuple(stop - start for start, stop in overlap)
+            starts = tuple(s.start for s in overlap)
+            sizes = tuple(s.stop - s.start for s in overlap)
             plans.append(
                 LoadPlan(
-                    offsets=_to_local(starts, target_box, target_offset),
+                    offsets=_to_local(starts, target_slice, target_offset),
                     sizes=sizes,
                     src_rank=rank,
                     src_fqn=fqn,
-                    src_offsets=_to_local(starts, source_box, source_offset),
+                    src_offsets=_to_local(starts, source_slice, source_offset),
                     src_sizes=sizes,
                 )
             )
-            remaining.extend(_subtract(box, source_box))
+            remaining.extend(_subtract(uncovered_slice, source_slice))
         uncovered = remaining
         if not uncovered:
             return plans
@@ -315,17 +333,19 @@ class CheckpointableTensorResharder(Resharder):
                 )
                 return None
             rank = min(group.ranks)
-            sources.extend((rank, box, offset) for box, offset in _shards(saved))
+            sources.extend(
+                (rank, global_slice, offset) for global_slice, offset in _shards(saved)
+            )
 
         fqn = get_fqn_from_nested_path(nested_path)
         plans: list[LoadPlan] = []
-        for box, offset in _shards(target_sharding):
-            shard_plans = _plan_shard(fqn, box, offset, sources)
+        for global_slice, offset in _shards(target_sharding):
+            shard_plans = _plan_shard(fqn, global_slice, offset, sources)
             if shard_plans is None:
                 logger.warning(
-                    "Saved shards of path %s do not cover its target block %s",
+                    "Saved shards of path %s do not cover its target slice %s",
                     nested_path,
-                    box,
+                    global_slice,
                 )
                 return None
             plans.extend(shard_plans)

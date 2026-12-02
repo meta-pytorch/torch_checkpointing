@@ -592,8 +592,8 @@ above.
 
 Planning describes each rank's local tensor as its chunks of the global tensor:
 rectangles whose indices are consecutive along every dim, in the global tensor and
-in the local tensor, each a `TensorSlice` with a global offset, a local offset and
-a shape. With `ShardSpec` and `ReplicateSpec` placements, every rank's local tensor
+in the local tensor, each a `TensorChunk` with a global offset, a local offset and
+a size. With `ShardSpec` and `ReplicateSpec` placements, every rank's local tensor
 is one chunk, unless it is empty. A `StridedShardSpec` can leave a rank holding several chunks that are not adjacent
 in the global tensor. For example, a tensor of shape `(8, 2)` with placements
 `(StridedShardSpec(dim=0, split_factor=2), ReplicateSpec())` on a 2 x 2 mesh gives

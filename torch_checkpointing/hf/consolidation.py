@@ -57,7 +57,7 @@ from ..resharding_utils import get_fqn_from_nested_path
 from ..safetensors_metadata import SafetensorsFileMetadata
 from ..storage.base_storage import ReadArgs, Storage, StorageConfig
 from ..storage.filesystem import LocalFileSystemStorageConfig
-from ..tensor_slice import TensorSlice
+from ..tensor_chunk import TensorChunk
 from ..types import NestedPath
 from .metadata import HF_SAFETENSORS_INDEX_FILE_TEMPLATE
 
@@ -66,7 +66,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 # A tensor as a rank serialized it, and where it goes in an output tensor: the
 # file it is in, the tensor as that file's header gives it (a meta tensor with
 # its shape, dtype and byte offset), and its place in the output.
-_SerializedTensor = tuple[str, torch.Tensor, TensorSlice]
+_SerializedTensor = tuple[str, torch.Tensor, TensorChunk]
 
 # Cap on concurrent readers. Reads block, so extra threads mainly hide
 # per-request latency rather than add bandwidth. Memory does not scale with this
@@ -341,7 +341,7 @@ def consolidate_hf_safetensors_checkpoint(
             ),
             output_file_paths=output_file_by_index.values(),
         )
-        fqn_to_tensor_slices = _build_fqn_to_tensor_slices(
+        fqn_to_tensor_chunks = _build_fqn_to_tensor_chunks(
             nested_path_to_metadata={
                 nested_path: groups
                 for nested_path, groups in (
@@ -352,12 +352,12 @@ def consolidate_hf_safetensors_checkpoint(
             rank_to_layout_info=item_metadata.rank_to_layout_info,
             file_metadata_by_rank=file_metadata_by_rank,
         )
-        tensor_slices_by_index: dict[
+        tensor_chunks_by_index: dict[
             int,
             dict[str, list[_SerializedTensor]],
         ] = {}
         for fqn, index in assigned_fqn_to_index_mapping.items():
-            tensor_slices_by_index.setdefault(index, {})[fqn] = fqn_to_tensor_slices[
+            tensor_chunks_by_index.setdefault(index, {})[fqn] = fqn_to_tensor_chunks[
                 fqn
             ]
         logger.info(
@@ -365,7 +365,7 @@ def consolidate_hf_safetensors_checkpoint(
             "fqns=%s/%s bytes=%s/%s indices=%s",
             rank,
             world_size,
-            len(tensor_slices_by_index),
+            len(tensor_chunks_by_index),
             len(output_file_by_index),
             len(assigned_fqn_to_index_mapping),
             len(fqn_to_index_mapping),
@@ -377,7 +377,7 @@ def consolidate_hf_safetensors_checkpoint(
             event_logger,
             "assign_work",
             rank=rank,
-            output_files=len(tensor_slices_by_index),
+            output_files=len(tensor_chunks_by_index),
             fqns=len(assigned_fqn_to_index_mapping),
         )
 
@@ -389,7 +389,7 @@ def consolidate_hf_safetensors_checkpoint(
             dist.barrier(group=consolidation_process_group)
         _log_phase(event_logger, "create_output_dir", rank=rank)
         _write_and_finalize_consolidated_output_files(
-            tensor_slices_by_index=tensor_slices_by_index,
+            tensor_chunks_by_index=tensor_chunks_by_index,
             fqn_to_index_mapping=fqn_to_index_mapping,
             fqn_to_num_bytes=fqn_to_num_bytes,
             output_file_by_index=output_file_by_index,
@@ -404,7 +404,7 @@ def consolidate_hf_safetensors_checkpoint(
             "Finished HF safetensors consolidation rank=%s output_files=%s "
             "fqns=%s bytes=%s",
             rank,
-            len(tensor_slices_by_index),
+            len(tensor_chunks_by_index),
             len(assigned_fqn_to_index_mapping),
             sum(fqn_to_num_bytes[fqn] for fqn in assigned_fqn_to_index_mapping),
             extra=event_logger(
@@ -412,7 +412,7 @@ def consolidate_hf_safetensors_checkpoint(
                 metric_name=f"{_HF_CONSOLIDATION_METRIC_PREFIX}.e2e.latency_ms",
                 end_to_end=True,
                 rank=rank,
-                output_files=len(tensor_slices_by_index),
+                output_files=len(tensor_chunks_by_index),
                 fqns=len(assigned_fqn_to_index_mapping),
             ),
         )
@@ -506,7 +506,7 @@ def _create_consolidation_process_group(
 
 
 def _write_and_finalize_consolidated_output_files(
-    tensor_slices_by_index: dict[
+    tensor_chunks_by_index: dict[
         int,
         dict[str, list[_SerializedTensor]],
     ],
@@ -522,7 +522,7 @@ def _write_and_finalize_consolidated_output_files(
 ) -> None:
     event_logger = EventLogger()
     _write_assigned_output_files(
-        tensor_slices_by_index,
+        tensor_chunks_by_index,
         output_file_by_index,
         storage,
     )
@@ -530,7 +530,7 @@ def _write_and_finalize_consolidated_output_files(
         event_logger,
         "write_output_files",
         rank=rank,
-        output_files=len(tensor_slices_by_index),
+        output_files=len(tensor_chunks_by_index),
     )
     if use_distributed:
         assert consolidation_process_group is not None
@@ -552,7 +552,7 @@ def _write_and_finalize_consolidated_output_files(
         _log_phase(event_logger, "wait_for_index", rank=rank)
 
 
-def _build_fqn_to_tensor_slices(
+def _build_fqn_to_tensor_chunks(
     nested_path_to_metadata: Mapping[
         NestedPath,
         list[GlobalObjectMetadata],
@@ -571,7 +571,7 @@ def _build_fqn_to_tensor_slices(
                 "FQN collision detected while converting checkpoint metadata "
                 f"NestedPath values for HF safetensors: {fqn!r}"
             )
-        result[fqn] = _resolve_distributed_tensor_slices(
+        result[fqn] = _resolve_distributed_tensor_chunks(
             nested_path=nested_path,
             groups=groups,
             rank_to_layout_info=rank_to_layout_info,
@@ -581,7 +581,7 @@ def _build_fqn_to_tensor_slices(
     return result
 
 
-def _resolve_distributed_tensor_slices(
+def _resolve_distributed_tensor_chunks(
     nested_path: NestedPath,
     groups: list[GlobalObjectMetadata],
     rank_to_layout_info: Mapping[int, LayoutInfo | None],
@@ -598,7 +598,7 @@ def _resolve_distributed_tensor_slices(
     sharding_metadata = group.sharding_metadata
     assert isinstance(sharding_metadata, DTensorShardingMetadata)
     for source_rank in sorted(group.ranks):
-        source = _resolve_distributed_tensor_slice(
+        source = _resolve_distributed_tensor_chunk(
             fqn=fqn,
             source_rank=source_rank,
             sharding_metadata=sharding_metadata,
@@ -607,8 +607,8 @@ def _resolve_distributed_tensor_slices(
         )
         if source is None:
             continue
-        _, _, tensor_slice = source
-        slice_key = (tensor_slice.global_offsets, tensor_slice.slice_shape)
+        _, _, tensor_chunk = source
+        slice_key = (tensor_chunk.global_offset, tensor_chunk.local_size)
         selected_slices.setdefault(slice_key, source)
 
     if not selected_slices:
@@ -653,7 +653,7 @@ def _validate_sharding_metadata_groups(
             )
 
 
-def _resolve_distributed_tensor_slice(
+def _resolve_distributed_tensor_chunk(
     fqn: str,
     source_rank: int,
     sharding_metadata: DTensorShardingMetadata,
@@ -675,7 +675,7 @@ def _resolve_distributed_tensor_slice(
             f"is missing checkpoint metadata FQN {fqn!r}"
         ) from e
 
-    local_shape, global_offsets = compute_local_shard_info(
+    local_shape, global_offset = compute_local_shard_info(
         sharding_metadata,
         source_rank,
     )
@@ -691,11 +691,11 @@ def _resolve_distributed_tensor_slice(
     return (
         file_metadata.file_path,
         written,
-        TensorSlice(
+        TensorChunk(
             global_shape=tuple(sharding_metadata.global_shape),
-            global_offsets=tuple(global_offsets),
-            local_offsets=(0,) * len(expected_local_shape),
-            slice_shape=expected_local_shape,
+            global_offset=tuple(global_offset),
+            local_offset=(0,) * len(expected_local_shape),
+            local_size=expected_local_shape,
         ),
     )
 
@@ -818,13 +818,13 @@ def _validate_input_output_paths_are_disjoint(
 
 
 def _prepare_metadata(
-    tensor_slices_by_fqn: dict[str, list[_SerializedTensor]],
+    tensor_chunks_by_fqn: dict[str, list[_SerializedTensor]],
 ) -> bytes:
     metadata = {}
     current_offset = 0
-    for fqn, sources in tensor_slices_by_fqn.items():
-        _, written, tensor_slice = sources[0]
-        global_shape = tensor_slice.global_shape
+    for fqn, sources in tensor_chunks_by_fqn.items():
+        _, written, tensor_chunk = sources[0]
+        global_shape = tensor_chunk.global_shape
         end_offset = current_offset + _output_bytes(sources)
         metadata[fqn] = {
             SHAPE_KEY: list(global_shape),
@@ -839,19 +839,19 @@ def _prepare_metadata(
 
 
 def _write_assigned_output_files(
-    tensor_slices_by_index: dict[
+    tensor_chunks_by_index: dict[
         int,
         dict[str, list[_SerializedTensor]],
     ],
     output_file_by_index: dict[int, str],
     storage: Storage,
 ) -> None:
-    if not tensor_slices_by_index:
+    if not tensor_chunks_by_index:
         return
 
     work_count = sum(
-        len(tensor_slices_by_fqn)
-        for tensor_slices_by_fqn in tensor_slices_by_index.values()
+        len(tensor_chunks_by_fqn)
+        for tensor_chunks_by_fqn in tensor_chunks_by_index.values()
     )
     assert work_count > 0
     # Memory is bounded by the budget, not by the thread count.
@@ -861,7 +861,7 @@ def _write_assigned_output_files(
     logger.info(
         "Writing assigned HF safetensors shards output_files=%s "
         "reader_threads=%s budget_bytes=%s",
-        len(tensor_slices_by_index),
+        len(tensor_chunks_by_index),
         reader_threads,
         _READER_MEMORY_BUDGET_BYTES,
     )
@@ -870,10 +870,10 @@ def _write_assigned_output_files(
             max_workers=reader_threads,
             initializer=register_handles,
         ) as read_executor:
-            for index, tensor_slices_by_fqn in tensor_slices_by_index.items():
+            for index, tensor_chunks_by_fqn in tensor_chunks_by_index.items():
                 _process_output_file(
                     output_file_by_index[index],
-                    tensor_slices_by_fqn,
+                    tensor_chunks_by_fqn,
                     storage,
                     read_executor,
                     reader_threads,
@@ -943,8 +943,8 @@ def _tensor_memory_bytes(sources: list[_SerializedTensor]) -> int:
     largest_buffered_source_bytes = max(
         (
             written.nbytes
-            for _, written, tensor_slice in sources
-            if tensor_slice.contiguous_global_element_range is None
+            for _, written, tensor_chunk in sources
+            if tensor_chunk.contiguous_global_element_range is None
         ),
         default=0,
     )
@@ -953,7 +953,7 @@ def _tensor_memory_bytes(sources: list[_SerializedTensor]) -> int:
 
 def _process_output_file(
     output_file: str,
-    tensor_slices_by_fqn: dict[str, list[_SerializedTensor]],
+    tensor_chunks_by_fqn: dict[str, list[_SerializedTensor]],
     storage: Storage,
     read_executor: concurrent.futures.ThreadPoolExecutor,
     reader_threads: int,
@@ -961,22 +961,22 @@ def _process_output_file(
     budget: _ReaderMemoryBudget,
 ) -> None:
     event_logger = EventLogger()
-    metadata_bytes = _prepare_metadata(tensor_slices_by_fqn)
+    metadata_bytes = _prepare_metadata(tensor_chunks_by_fqn)
     total_tensor_bytes = 0
-    for sources in tensor_slices_by_fqn.values():
+    for sources in tensor_chunks_by_fqn.values():
         total_tensor_bytes += _output_bytes(sources)
     _log_phase(
         event_logger,
         "output_shard.metadata",
         output_file=output_file,
-        tensors=len(tensor_slices_by_fqn),
+        tensors=len(tensor_chunks_by_fqn),
         bytes=total_tensor_bytes,
     )
     start_time = time.monotonic()
     logger.info(
         "Writing consolidated HF safetensors shard output_file=%s tensors=%s bytes=%s",
         output_file,
-        len(tensor_slices_by_fqn),
+        len(tensor_chunks_by_fqn),
         total_tensor_bytes,
     )
     written_tensor_bytes = 0
@@ -987,7 +987,7 @@ def _process_output_file(
         output_stream.write(metadata_bytes)
         with closing(
             _read_full_tensors_in_order(
-                tensor_slices_by_fqn,
+                tensor_chunks_by_fqn,
                 storage,
                 read_executor,
                 reader_threads,
@@ -1032,7 +1032,7 @@ def _process_output_file(
     logger.info(
         "Finished consolidated HF safetensors shard output_file=%s tensors=%s bytes=%s",
         output_file,
-        len(tensor_slices_by_fqn),
+        len(tensor_chunks_by_fqn),
         total_tensor_bytes,
         extra=event_logger(
             EventType.LOG_METRIC,
@@ -1041,14 +1041,14 @@ def _process_output_file(
             ),
             end_to_end=True,
             output_file=output_file,
-            tensors=len(tensor_slices_by_fqn),
+            tensors=len(tensor_chunks_by_fqn),
             bytes=total_tensor_bytes,
         ),
     )
 
 
 def _read_full_tensors_in_order(
-    tensor_slices_by_fqn: Mapping[str, list[_SerializedTensor]],
+    tensor_chunks_by_fqn: Mapping[str, list[_SerializedTensor]],
     storage: Storage,
     read_executor: concurrent.futures.ThreadPoolExecutor,
     reader_threads: int,
@@ -1056,8 +1056,8 @@ def _read_full_tensors_in_order(
     budget: _ReaderMemoryBudget,
 ) -> Generator[memoryview, None, None]:
     """Prefetch tensors in metadata order, bounded by the reader memory budget."""
-    work = list(tensor_slices_by_fqn.values())
-    work_sizes = [_tensor_memory_bytes(tensor_slices) for tensor_slices in work]
+    work = list(tensor_chunks_by_fqn.values())
+    work_sizes = [_tensor_memory_bytes(tensor_chunks) for tensor_chunks in work]
     pending: deque[tuple[concurrent.futures.Future[memoryview], int]] = deque()
     next_index = 0
 
@@ -1102,9 +1102,9 @@ def _read_full_tensors_in_order(
 
 def _output_bytes(sources: list[_SerializedTensor]) -> int:
     """Bytes of the output tensor that ``sources`` fill."""
-    _, written, tensor_slice = sources[0]
+    _, written, tensor_chunk = sources[0]
     return torch.empty(
-        tensor_slice.global_shape, dtype=written.dtype, device="meta"
+        tensor_chunk.global_shape, dtype=written.dtype, device="meta"
     ).nbytes
 
 
@@ -1152,13 +1152,13 @@ def _reader_handle_pool() -> tuple[
 
 
 def _read_full_tensor(
-    tensor_slices: list[_SerializedTensor],
+    tensor_chunks: list[_SerializedTensor],
     storage: Storage,
     handles: _ReaderHandles,
 ) -> memoryview:
-    full_tensor_mv = memoryview(bytearray(_output_bytes(tensor_slices)))
+    full_tensor_mv = memoryview(bytearray(_output_bytes(tensor_chunks)))
     _read_full_tensor_into_from_storage(
-        tensor_slices,
+        tensor_chunks,
         storage,
         full_tensor_mv,
         handles,
@@ -1167,18 +1167,18 @@ def _read_full_tensor(
 
 
 def _read_full_tensor_into_from_storage(
-    tensor_slices: list[_SerializedTensor],
+    tensor_chunks: list[_SerializedTensor],
     storage: Storage,
     full_tensor_mv: memoryview,
     handles: _ReaderHandles,
 ) -> None:
-    _, _, first_slice = tensor_slices[0]
-    output_global_shape = first_slice.global_shape
+    _, _, first_chunk = tensor_chunks[0]
+    output_global_shape = first_chunk.global_shape
     if not output_global_shape:
-        assert len(tensor_slices) == 1, (
+        assert len(tensor_chunks) == 1, (
             "Scalar tensors require exactly one source slice"
         )
-    for file_path, written, tensor_slice in tensor_slices:
+    for file_path, written, tensor_chunk in tensor_chunks:
         file_handle = handles.by_path.get(file_path)
         if file_handle is None:
             # Safetensors offsets and Python buffers are not guaranteed to
@@ -1188,7 +1188,7 @@ def _read_full_tensor_into_from_storage(
                 ReadArgs(pre_read_full_file=False, direct_io=False),
             )
             handles.by_path[file_path] = file_handle
-        destination_range = tensor_slice.contiguous_global_element_range
+        destination_range = tensor_chunk.contiguous_global_element_range
         if destination_range is not None:
             start, end = (index * written.element_size() for index in destination_range)
             _read_tensor_data_into(
@@ -1207,8 +1207,8 @@ def _read_full_tensor_into_from_storage(
             data_to_write,
             written.element_size(),
             list(output_global_shape),
-            list(tensor_slice.global_offsets),
-            list(tensor_slice.slice_shape),
+            list(tensor_chunk.global_offset),
+            list(tensor_chunk.local_size),
         )
         del data_to_write
 

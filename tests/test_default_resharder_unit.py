@@ -25,6 +25,7 @@ from torch_checkpointing.checkpoint_layout import (
     SafetensorsSerialization,
     TorchSerialization,
 )
+from torch_checkpointing.default_load_plan_executor import _slice_tensor
 from torch_checkpointing.default_resharder import (
     _local_chunks,
     _to_dtensor_placements,
@@ -50,7 +51,7 @@ from torch_checkpointing.resharding_utils import (
     deduplicate_source_chunks,
 )
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
-from torch_checkpointing.tensor_slice import TensorSlice
+from torch_checkpointing.tensor_chunk import TensorChunk
 from torch_checkpointing.types import NestedPath
 
 from .resharding_test_utils import dtensor_local_shard, plan_and_execute
@@ -470,10 +471,6 @@ def _local_tensor(
     )
 
 
-def _region(offsets: tuple[int, ...], sizes: tuple[int, ...]) -> tuple[slice, ...]:
-    return tuple(slice(o, o + n) for o, n in zip(offsets, sizes))
-
-
 @pytest.mark.parametrize(
     ("global_shape", "mesh_shape", "placements"), STRIDED_SHARDING_CASES
 )
@@ -489,11 +486,11 @@ def test_local_chunks_rebuild_the_local_tensor(
         actual = torch.full_like(expected, -1)
         for chunk in _local_chunks(metadata, rank):
             assert chunk.global_shape == global_shape
-            assert 0 not in chunk.slice_shape
-            local = _region(chunk.local_offsets, chunk.slice_shape)
+            assert 0 not in chunk.local_size
+            local = chunk.local_slice
             # Each element of the local tensor is in exactly one chunk.
             assert (actual[local] == -1).all(), f"rank {rank}"
-            actual[local] = full[_region(chunk.global_offsets, chunk.slice_shape)]
+            actual[local] = full[chunk.global_slice]
         assert torch.equal(actual, expected), f"rank {rank}"
 
 
@@ -501,22 +498,22 @@ def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
     # Rank 0 holds global rows 0, 1 and 4, 5, at local rows 0, 1 and 2, 3.
     chunks = _local_chunks(_sharding((8, 2), (2, 2), (SS(0, 2), R())), 0)
     assert chunks == (
-        TensorSlice(
+        TensorChunk(
             global_shape=(8, 2),
-            global_offsets=(0, 0),
-            local_offsets=(0, 0),
-            slice_shape=(2, 2),
+            global_offset=(0, 0),
+            local_offset=(0, 0),
+            local_size=(2, 2),
         ),
-        TensorSlice(
+        TensorChunk(
             global_shape=(8, 2),
-            global_offsets=(4, 0),
-            local_offsets=(2, 0),
-            slice_shape=(2, 2),
+            global_offset=(4, 0),
+            local_offset=(2, 0),
+            local_size=(2, 2),
         ),
     )
 
 
-# Each chunk is (global_offsets, local_offsets, slice_shape).
+# Each chunk is (global_offset, local_offset, local_size).
 @pytest.mark.parametrize(
     ("mesh_shape", "placements", "rank", "chunks", "shard_info"),
     [
@@ -548,7 +545,7 @@ def test_compute_local_shard_info_accepts_chunks_that_one_offset_describes(
     metadata = _sharding((8, 2), mesh_shape, placements)
     # Planning keeps the chunks as the placements give them.
     assert _local_chunks(metadata, rank) == tuple(
-        TensorSlice((8, 2), *chunk) for chunk in chunks
+        TensorChunk((8, 2), *chunk) for chunk in chunks
     )
     assert compute_local_shard_info(metadata, rank) == shard_info
 
@@ -641,9 +638,9 @@ def test_load_plans_rebuild_strided_shard_local_tensors(
         for plan in plans[("weight",)]:
             assert plan.sizes == plan.src_sizes
             src = _local_tensor(full, source_sharding, plan.src_rank)
-            target_region = _region(plan.offsets, plan.sizes)
-            assert (actual[target_region] == -1).all(), f"rank {rank}"
-            actual[target_region] = src[_region(plan.src_offsets, plan.src_sizes)]
+            target = _slice_tensor(actual, plan.offsets, plan.sizes)
+            assert (target == -1).all(), f"rank {rank}"
+            target.copy_(_slice_tensor(src, plan.src_offsets, plan.src_sizes))
         assert torch.equal(actual, expected), f"rank {rank}"
 
 

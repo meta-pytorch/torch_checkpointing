@@ -287,9 +287,9 @@ def _copy_strided(
     target: torch.Tensor,
     chunk: torch.Tensor,
 ) -> None:
-    """Copy the region of ``source`` at file byte ``start`` into ``target``.
+    """Copy the slice of ``source`` at file byte ``start`` into ``target``.
 
-    The region has ``target``'s shape and ``source``'s element ``strides``. It is
+    The slice has ``target``'s shape and ``source``'s element ``strides``. It is
     read through ``chunk`` a block of whole rows at a time.
     """
     element_size = source.element_size()

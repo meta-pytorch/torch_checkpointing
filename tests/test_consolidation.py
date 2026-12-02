@@ -56,7 +56,7 @@ from torch_checkpointing.storage.filesystem import (
     LocalFileSystemStorage,
     LocalFileSystemStorageConfig,
 )
-from torch_checkpointing.tensor_slice import TensorSlice
+from torch_checkpointing.tensor_chunk import TensorChunk
 from torch_checkpointing.types import NestedPath
 
 
@@ -414,7 +414,7 @@ def test_safetensors_file_metadata_reads_unresolved_file_header(
     )
 
 
-def test_build_fqn_to_tensor_slices_selects_one_complete_metadata_group() -> None:
+def test_build_fqn_to_tensor_chunks_selects_one_complete_metadata_group() -> None:
     # Both groups shard the same tensor two ways, over disjoint rank pairs.
     groups = [
         GlobalObjectMetadata(
@@ -436,7 +436,7 @@ def test_build_fqn_to_tensor_slices_selects_one_complete_metadata_group() -> Non
     ]
     ranks = (0, 1, 2, 3)
 
-    result = consolidation_module._build_fqn_to_tensor_slices(
+    result = consolidation_module._build_fqn_to_tensor_chunks(
         {("weight",): groups},
         {rank: _layout(f"model_{rank}.safetensors") for rank in ranks},
         {rank: _two_element_file_metadata(rank) for rank in ranks},
@@ -446,13 +446,13 @@ def test_build_fqn_to_tensor_slices_selects_one_complete_metadata_group() -> Non
         "model_0.safetensors",
         "model_3.safetensors",
     ]
-    assert [tensor_slice.global_offsets for _, _, tensor_slice in result] == [
+    assert [tensor_chunk.global_offset for _, _, tensor_chunk in result] == [
         (0,),
         (2,),
     ]
 
 
-def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> None:
+def test_build_fqn_to_tensor_chunks_resolves_strided_shard(tmp_path: Path) -> None:
     """FSDP + TP emits StridedShard; each rank still holds one contiguous block."""
     sharding_metadata = DTensorShardingMetadata(
         global_shape=(8, 2),
@@ -476,7 +476,7 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
             file_path=os.fspath(file_path),
         )
 
-    tensor_slices = consolidation_module._build_fqn_to_tensor_slices(
+    tensor_chunks = consolidation_module._build_fqn_to_tensor_chunks(
         {
             ("weight",): [
                 GlobalObjectMetadata(
@@ -489,8 +489,8 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
     )["weight"]
 
     assert {
-        file_path: tensor_slice.global_offsets
-        for file_path, _, tensor_slice in tensor_slices
+        file_path: tensor_chunk.global_offset
+        for file_path, _, tensor_chunk in tensor_chunks
     } == {
         file_metadata_by_rank[0].file_path: (0, 0),
         file_metadata_by_rank[1].file_path: (4, 0),
@@ -498,7 +498,7 @@ def test_build_fqn_to_tensor_slices_resolves_strided_shard(tmp_path: Path) -> No
         file_metadata_by_rank[3].file_path: (6, 0),
     }
     assert all(
-        tensor_slice.slice_shape == (2, 2) for _, _, tensor_slice in tensor_slices
+        tensor_chunk.local_size == (2, 2) for _, _, tensor_chunk in tensor_chunks
     )
 
 
@@ -576,14 +576,14 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
     for source_rank, source_file in enumerate(source_files):
         safetensors_save_file({"scalar": torch.tensor(source_rank)}, source_file)
     storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
-    tensor_slices = [
+    tensor_chunks = [
         (
             os.fspath(source_file),
             SafetensorsFileMetadata.from_file(
                 storage=storage, file_path=os.fspath(source_file)
             ).tensors["scalar"],
-            TensorSlice(
-                global_shape=(), global_offsets=(), local_offsets=(), slice_shape=()
+            TensorChunk(
+                global_shape=(), global_offset=(), local_offset=(), local_size=()
             ),
         )
         for source_file in source_files
@@ -603,7 +603,7 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
             ):
                 _process_output_file(
                     os.fspath(tmp_path / "output.safetensors"),
-                    {"scalar": tensor_slices},
+                    {"scalar": tensor_chunks},
                     storage,
                     read_executor,
                     1,
@@ -712,11 +712,11 @@ def test_reader_handles_are_reused_across_tensors(tmp_path: Path) -> None:
                 source_slice = (
                     file_metadata.file_path,
                     file_metadata.tensors[fqn],
-                    TensorSlice(
+                    TensorChunk(
                         global_shape=(2, 2),
-                        global_offsets=(0, 0),
-                        local_offsets=(0, 0),
-                        slice_shape=(2, 2),
+                        global_offset=(0, 0),
+                        local_offset=(0, 0),
+                        local_size=(2, 2),
                     ),
                 )
                 consolidation_module._read_full_tensor_into_from_storage(

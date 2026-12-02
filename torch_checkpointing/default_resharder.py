@@ -10,7 +10,7 @@ DTensor resharding for checkpoint loading across different distributed configura
 This module provides a Resharder implementation that uses DTensor's native placement APIs
 to compute shard geometry and plan resharding.
 
-A rank's local tensor is described as a list of chunks: `TensorSlice`s, each a
+A rank's local tensor is described as a list of chunks: `TensorChunk`s, each a
 rectangle that is contiguous both in the global tensor and in the local tensor.
 `Shard` and `Replicate` placements give every rank one chunk, or none if its
 local tensor is empty. A `_StridedShard` can leave a rank holding several chunks
@@ -21,8 +21,8 @@ The core algorithm:
    local tensor.
 2. For each source rank, compute the non-empty chunks of its local tensor similarly.
 3. Intersect every source chunk with every target chunk in global coordinates.
-4. For each intersection, create a LoadPlan mapping the source local region to the
-   target local region.
+4. For each intersection, create a LoadPlan mapping the source local slice to the
+   target local slice.
 5. Deduplicate across replicated source ranks and optimize source rank selection.
 """
 
@@ -68,7 +68,7 @@ from .resharding_utils import (
     deduplicate_source_chunks,
     get_fqn_from_nested_path,
 )
-from .tensor_slice import TensorSlice
+from .tensor_chunk import TensorChunk, TensorSlice
 from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
 
@@ -142,7 +142,7 @@ def _mesh_coordinate(metadata: DTensorShardingMetadata, rank: int) -> tuple[int,
 def _local_chunks(
     metadata: DTensorShardingMetadata,
     rank: int,
-) -> tuple[TensorSlice, ...]:
+) -> tuple[TensorChunk, ...]:
     """The non-empty chunks of the global tensor that a rank's local tensor holds.
 
     Placements without a `_StridedShard` give one chunk, at local offset zero,
@@ -177,11 +177,11 @@ def _local_chunks(
     )
     # Outside LocalTensorMode, every value is an int.
     return tuple(
-        TensorSlice(
+        TensorChunk(
             global_shape=metadata.global_shape,
-            global_offsets=global_offset,
-            local_offsets=local_offset,
-            slice_shape=size,
+            global_offset=global_offset,
+            local_offset=local_offset,
+            local_size=size,
         )
         for global_offset, local_offset, size in zip(
             global_offsets, local_offsets, local_sizes
@@ -229,15 +229,13 @@ def compute_local_shard_info(
         # Goes away once HF consolidation reads chunks instead of one offset.
         if len(chunks) > 1:
             offsets = {
-                tuple(
-                    glob - loc for glob, loc in zip(c.global_offsets, c.local_offsets)
-                )
+                tuple(glob - loc for glob, loc in zip(c.global_offset, c.local_offset))
                 for c in chunks
             }
             # The chunks are disjoint and inside the local tensor, so if their
             # sizes add up to its size, they tile it.
             if len(offsets) != 1 or sum(
-                math.prod(c.slice_shape) for c in chunks
+                math.prod(c.local_size) for c in chunks
             ) != math.prod(local_shape):
                 raise ValueError(
                     f"Rank {rank}'s local tensor holds {len(chunks)} separate "
@@ -250,41 +248,36 @@ def compute_local_shard_info(
     return local_shape, global_offset
 
 
-# A region of a tensor: the indices [start, stop) along each dimension, as
-# `TensorSlice.global_slice` gives them.
-_Region = tuple[tuple[int, int], ...]
-
-
-def _intersect_slices(s1: _Region, s2: _Region) -> _Region | None:
-    """Calculate intersection of two multi-dimensional regions.
+def _intersect_slices(s1: TensorSlice, s2: TensorSlice) -> TensorSlice | None:
+    """Calculate intersection of two multi-dimensional slices.
 
     Args:
-        s1: First region, a ``(start, stop)`` pair per dimension.
-        s2: Second region, a ``(start, stop)`` pair per dimension.
+        s1: First tuple of slices (one per dimension).
+        s2: Second tuple of slices (one per dimension).
 
     Returns:
-        The region both share, or None if they do not overlap.
+        Tuple of intersection slices, or None if no intersection exists.
     """
     if len(s1) != len(s2):
         return None
 
     intersection = []
-    for (a_start, a_stop), (b_start, b_stop) in zip(s1, s2):
-        start = max(a_start, b_start)
-        stop = min(a_stop, b_stop)
+    for a, b in zip(s1, s2):
+        start = max(a.start, b.start)
+        stop = min(a.stop, b.stop)
         if start >= stop:
             return None
-        intersection.append((start, stop))
+        intersection.append(slice(start, stop))
 
     return tuple(intersection)
 
 
-def _local_offset_of(global_region: _Region, chunk: TensorSlice) -> tuple[int, ...]:
-    """Where ``global_region``, which lies inside ``chunk``, starts in the local tensor."""
+def _local_offset_of(global_slice: TensorSlice, chunk: TensorChunk) -> tuple[int, ...]:
+    """Where ``global_slice``, which lies inside ``chunk``, starts in the local tensor."""
     return tuple(
-        start - global_start + local_start
-        for (start, _), global_start, local_start in zip(
-            global_region, chunk.global_offsets, chunk.local_offsets
+        s.start - global_start + local_start
+        for s, global_start, local_start in zip(
+            global_slice, chunk.global_offset, chunk.local_offset
         )
     )
 
@@ -292,8 +285,8 @@ def _local_offset_of(global_region: _Region, chunk: TensorSlice) -> tuple[int, .
 def _load_plans_between_chunks(
     fqn: str,
     src_rank: int,
-    src_chunks: tuple[TensorSlice, ...],
-    targets: Sequence[tuple[TensorSlice, _Region]],
+    src_chunks: tuple[TensorChunk, ...],
+    targets: Sequence[tuple[TensorChunk, TensorSlice]],
 ) -> list[LoadPlan]:
     """One LoadPlan for each overlap between a source chunk and a target chunk.
 
@@ -301,7 +294,7 @@ def _load_plans_between_chunks(
         fqn: FQN of the tensor in the source checkpoint.
         src_rank: Rank whose local tensor holds ``src_chunks``.
         src_chunks: Chunks of the source rank's local tensor.
-        targets: Chunks of the target rank's local tensor, each with the region
+        targets: Chunks of the target rank's local tensor, each with the slice
             of the global tensor it holds.
 
     Returns:
@@ -315,7 +308,7 @@ def _load_plans_between_chunks(
             intersection = _intersect_slices(src_global_slice, target_global_slice)
             if intersection is None:
                 continue
-            sizes = tuple(stop - start for start, stop in intersection)
+            sizes = tuple(s.stop - s.start for s in intersection)
             load_plans.append(
                 LoadPlan(
                     offsets=_local_offset_of(intersection, target_chunk),
@@ -482,7 +475,7 @@ class DefaultResharder(Resharder):
 
             # Track the chunks of source ranks already planned, to deduplicate
             # replicated ranks
-            seen_source_chunks: set[tuple[TensorSlice, ...]] = set()
+            seen_source_chunks: set[tuple[TensorChunk, ...]] = set()
 
             for group in source_groups:
                 src_sharding = group.sharding_metadata
