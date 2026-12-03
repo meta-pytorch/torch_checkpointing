@@ -343,7 +343,10 @@ class DefaultMetadataManager(MetadataManager):
         Returns:
             Compacted metadata dict with non-representative entries removed
         """
-        compacted: dict[str, dict[NestedPath, ShardingMetadata]] = {}
+        compacted: LocalMetadata = {}
+        # Pickle shares references, not equal values. Intern across this rank's
+        # items, but only for the descriptors that will actually be sent.
+        canonical: dict[ShardingMetadata, ShardingMetadata] = {}
         current_rank = self._rank_info.global_rank
 
         for item_key, nested_path_to_metadata in item_to_metadata.items():
@@ -355,7 +358,9 @@ class DefaultMetadataManager(MetadataManager):
                     representative = min(equiv_ranks)
                     if current_rank != representative:
                         continue
-                item_compacted[nested_path] = sharding_metadata
+                item_compacted[nested_path] = canonical.setdefault(
+                    sharding_metadata, sharding_metadata
+                )
 
             if item_compacted:
                 compacted[item_key] = item_compacted

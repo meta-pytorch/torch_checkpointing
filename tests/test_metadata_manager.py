@@ -57,6 +57,26 @@ from .resharding_test_utils import (
 )
 
 
+def test_compact_interns_equal_contributions_across_items() -> None:
+    first = CustomObject("shared").__pt_sharding_metadata__()
+    equal = CustomObject("shared").__pt_sharding_metadata__()
+    other = CustomObject("other").__pt_sharding_metadata__()
+    local = {
+        "model": {("weight",): first},
+        "optimizer": {("moment",): equal, ("other",): other},
+    }
+    assert first is not equal
+    manager = DefaultMetadataManager(RankInfo(0, 2, 0, 2))
+
+    compacted = manager._compact(local)
+    restored = pickle.loads(pickle.dumps(compacted))
+
+    assert restored == local
+    assert restored["model"][("weight",)] is restored["optimizer"][("moment",)]
+    assert restored["optimizer"][("other",)] != restored["optimizer"][("moment",)]
+    assert local["optimizer"][("moment",)] is equal
+
+
 @pytest.mark.parametrize("use_equivalent_ranks", [False, True])
 def test_merge_reuses_rank_tuples(use_equivalent_ranks: bool) -> None:
     ranks = (2, 0, 1)
