@@ -30,6 +30,7 @@ from torch_checkpointing.checkpoint_process import (
     WorkerResponse,
 )
 from torch_checkpointing.checkpoint_writer import (
+    CallbackArgs,
     CheckpointWriterArgs,
     CheckpointWriterConfig,
 )
@@ -810,6 +811,7 @@ class TestCheckpointProcess(TestCase):
                 config=CheckpointWriterConfig(),
                 rank_info=rank_info,
                 storage_config=LocalFileSystemStorageConfig(),
+                pre_finalize_callback=_record_rss_mib,
             ),
         )
         try:
@@ -838,37 +840,44 @@ class TestCheckpointProcess(TestCase):
                 }
             )
             with tempfile.TemporaryDirectory() as tmpdir:
-                write_fut = checkpoint_process.write(
-                    checkpoint_info=info, path=os.path.join(tmpdir, "ckpt")
-                )
-
-                mem_hi = _rss_mib(child_pid) - baseline
+                path = os.path.join(tmpdir, "ckpt")
+                write_fut = checkpoint_process.write(checkpoint_info=info, path=path)
                 del info
                 del tensors
                 gc.collect()
+                write_fut.result()  # Assert no throw
 
-                # We expect the child process RSS to increase by about payload_mib when
-                # the shared tensors get mapped and then drop back down to baseline when
-                # they are released. Leave some wiggle room.
-                upper_threshold = payload_mib * 0.75
+                # Writing the tensors faults their pages into the subprocess, so its
+                # RSS should grow by about payload_mib, but only until the request is
+                # dropped. That peak can be too brief to catch by polling from here.
+                with open(os.path.join(path, _RSS_FILE_NAME)) as f:
+                    growth = float(f.read()) - baseline
+                assert growth > payload_mib * 0.75, (
+                    f"Expected the subprocess to map the {payload_mib} MiB payload "
+                    f"while writing it, but its RSS only grew by {growth} MiB"
+                )
+
+                # The subprocess drops the request just after it replies.
                 lower_threshold = payload_mib * 0.25
                 deadline = time.monotonic() + 30
-                while time.monotonic() < deadline:
-                    retained = _rss_mib(child_pid) - baseline
-                    mem_hi = max(mem_hi, retained)
-                    if mem_hi > upper_threshold and retained < lower_threshold:
-                        break
+                retained = _rss_mib(child_pid) - baseline
+                while retained >= lower_threshold and time.monotonic() < deadline:
                     time.sleep(0.05)
-
-                assert mem_hi > upper_threshold, (
-                    f"Expected to see a memory spike of {payload_mib} MiB but only saw {mem_hi} MiB"
-                )
+                    retained = _rss_mib(child_pid) - baseline
                 assert retained < lower_threshold, (
                     f"Expected memory to be freed, but still holding onto {retained} MiB"
                 )
-                write_fut.result()  # Assert no throw
         finally:
             checkpoint_process.close()
+
+
+_RSS_FILE_NAME = "subprocess_rss_mib"
+
+
+def _record_rss_mib(args: CallbackArgs) -> None:
+    """Record the current process's RSS next to the checkpoint files it just wrote."""
+    with open(os.path.join(args.path, _RSS_FILE_NAME), "w") as f:
+        f.write(str(_rss_mib(os.getpid())))
 
 
 def _rss_mib(pid: int) -> float:
