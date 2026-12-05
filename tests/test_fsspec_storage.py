@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import errno
 import os
 import pickle
 import uuid
@@ -188,7 +189,7 @@ def test_rename_directory_rejects_populated_destination(storage, root):
     _put(storage, root / "src" / "payload.bin")
     _put(storage, root / "dst" / "existing.bin")
 
-    with pytest.raises(OSError):
+    with pytest.raises(FileExistsError):
         storage.rename(root / "src", root / "dst", is_directory=True)
 
     # Neither side is touched: no nesting, no merge, no deletion.
@@ -200,11 +201,31 @@ def test_rename_directory_rejects_file_destination(storage, root):
     _put(storage, root / "src" / "payload.bin")
     _put(storage, root / "dst", b"not a directory")
 
-    with pytest.raises(OSError):
+    with pytest.raises(FileExistsError) as error:
         storage.rename(root / "src", root / "dst", is_directory=True)
 
+    assert error.value.errno == errno.ENOTDIR
     assert storage.read(root / "dst") == b"not a directory"
     assert storage.ls(root / "src") == ["payload.bin"]
+
+
+def test_rename_directory_rejects_symlink_destination(tmp_path):
+    """A symlink is refused like a file, never followed into its target."""
+    storage = FsspecStorageConfig(protocol="file").create_storage()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "payload.bin").write_bytes(b"new")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "keep.bin").write_bytes(b"keep")
+    link = tmp_path / "dst"
+    link.symlink_to(target)
+
+    with pytest.raises(FileExistsError) as error:
+        storage.rename(tmp_path / "src", link, is_directory=True)
+
+    assert error.value.errno == errno.ENOTDIR
+    assert link.is_symlink()
+    assert os.listdir(target) == ["keep.bin"]
 
 
 def test_rename_directory_leaves_prefix_siblings_alone(storage, root):
@@ -242,7 +263,7 @@ def test_rename_file_rejects_directory_destination(storage, root):
     _put(storage, root / "a.bin", b"one")
     _put(storage, root / "dst" / "existing.bin")
 
-    with pytest.raises(OSError):
+    with pytest.raises(FileExistsError):
         storage.rename(root / "a.bin", root / "dst")
 
     assert storage.read(root / "a.bin") == b"one"
@@ -283,7 +304,7 @@ def test_rename_file_flagged_as_directory_rejects_empty_directory(storage, root)
     _put(storage, root / "a.bin", b"one")
     empty = _empty_directory(storage, root / "empty")
 
-    with pytest.raises(OSError):
+    with pytest.raises(FileExistsError):
         storage.rename(root / "a.bin", empty, is_directory=True)
 
     assert storage.read(root / "a.bin") == b"one"

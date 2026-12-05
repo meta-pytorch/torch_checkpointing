@@ -195,6 +195,31 @@ class ReadArgs:
 When `read_args` is `None`, backends fall back to their own defaults (see how
 `LocalFileSystemStorage.stream_read` treats a missing `read_args` below).
 
+## Choosing storage for checkpoints
+
+A staged save commits by renaming its staging directory onto the final path
+(see [the writer](design.md#the-writer)). That commit is all-or-nothing only
+where the storage renames a directory in one step:
+
+| Storage | Directory rename |
+| --- | --- |
+| Local POSIX filesystem, staging and final path on the same filesystem | Atomic (`os.rename`) |
+| GCS bucket with hierarchical namespace (HNS), through `FsspecStorage` (`gs://`) with gcsfs >= 2026.3.0 | Atomic folder rename |
+| GCS Rapid Storage (zonal) bucket, which always has HNS, with the same gcsfs floor | Atomic folder rename |
+| gcsfuse mount of an HNS bucket | Atomic folder rename |
+| Flat (non-HNS) GCS bucket, through `gs://` or gcsfuse with `--rename-dir-limit` | Not atomic: one copy and delete per object |
+| Amazon S3 general-purpose bucket | Not atomic: one copy and delete per object |
+| Local paths on different filesystems | Not atomic: `LocalFileSystemStorage` falls back to copying |
+
+gcsfs added HNS folder rename in 2026.1.0 and fixed a race in it in 2026.3.0
+([changelog](https://gcsfs.readthedocs.io/en/latest/changelog.html)); older
+versions copy object by object even on an HNS bucket.
+
+On storage without atomic directory rename, a save interrupted mid-commit can
+leave the final path partly written, including `metadata.pkl` next to missing
+files, which a reader may take for a complete checkpoint. Prefer one
+of the atomic rows for checkpoints.
+
 ## Wiring a backend into a checkpoint
 
 You do **not** call `create_storage()` yourself for the common path. Hand the
@@ -367,7 +392,7 @@ save subprocess rebuilds the storage from it.
 destination and then calls the driver's move. Where that move is a single
 directory rename, it is atomic. On a flat object store each object is copied
 and then deleted, so a crash midway can leave the final checkpoint directory
-partly written.
+partly written. See [Choosing storage for checkpoints](#choosing-storage-for-checkpoints).
 
 **The listing cache is turned off.** Some drivers cache directory listings per
 client and trust them when looking a path up, but other ranks and the save

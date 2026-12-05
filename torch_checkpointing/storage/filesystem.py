@@ -323,15 +323,14 @@ class LocalFileSystemStorage(Storage):
 
         # Cross-filesystem move: copy the contents over, then drop the source.
         # The destination is vetted up front because copytree would merge into
-        # it, which loses the "commit onto unoccupied space" guarantee.
-        if os.path.exists(dst_path) and (
-            not os.path.isdir(dst_path) or os.listdir(dst_path)
+        # it, which loses the "commit onto unoccupied space" guarantee. A
+        # symlink occupies dst_path whatever it points to.
+        if os.path.islink(dst_path) or (
+            os.path.exists(dst_path) and not os.path.isdir(dst_path)
         ):
-            raise _occupied_destination_error(
-                src_path,
-                dst_path,
-                errno.ENOTEMPTY if os.path.isdir(dst_path) else errno.ENOTDIR,
-            )
+            raise _occupied_destination_error(src_path, dst_path, errno.ENOTDIR)
+        if os.path.isdir(dst_path) and os.listdir(dst_path):
+            raise _occupied_destination_error(src_path, dst_path, errno.ENOTEMPTY)
         os.makedirs(dst_path, exist_ok=True)
         shutil.copytree(str(src_path), str(dst_path), dirs_exist_ok=True)
         shutil.rmtree(str(src_path))
