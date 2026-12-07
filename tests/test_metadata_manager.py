@@ -1011,3 +1011,36 @@ def test_failed_recompute_drops_the_old_metadata():
             )
 
     assert not manager.has_computed_metadata()
+
+
+def _no_64bit_non_sum_all_reduce(real_all_reduce):
+    """Mirror backends (e.g. TPU's tpu_dist) that allow only SUM/AVG on 64-bit dtypes."""
+    dtypes_64bit = {torch.int64, torch.uint64, torch.float64}
+
+    def all_reduce(tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        if tensor.dtype in dtypes_64bit and op not in (
+            dist.ReduceOp.SUM,
+            dist.ReduceOp.AVG,
+        ):
+            raise NotImplementedError(
+                f"reduce op {op} is not supported for {tensor.dtype} tensors"
+            )
+        return real_all_reduce(tensor, op=op, group=group, async_op=async_op)
+
+    return all_reduce
+
+
+def test_all_gather_pickled_data_avoids_64bit_max_all_reduce() -> None:
+    dist.init_process_group(
+        backend="cpu:gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+        manager = DefaultMetadataManager(
+            RankInfo(global_rank=0, global_world_size=1, role_rank=0, role_world_size=1)
+        )
+        with mock.patch.object(
+            dist, "all_reduce", _no_64bit_non_sum_all_reduce(dist.all_reduce)
+        ):
+            assert manager._all_gather_pickled_data({"a": 1}) == {0: {"a": 1}}
+    finally:
+        dist.destroy_process_group()
