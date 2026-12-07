@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +23,11 @@ from torch.distributed.tensor.placement_types import (
 from ._dtensor_utils import compute_local_shape_and_chunks
 from .checkpointable import CheckpointableTensor
 from .distributed_metadata import ShardingMetadata
+
+
+def _nested_tuple(entries: Sequence[Sequence[int]]) -> tuple[tuple[int, ...], ...]:
+    """``entries`` as a tuple of tuples."""
+    return tuple(map(tuple, entries))
 
 
 @dataclass(frozen=True)
@@ -41,22 +47,6 @@ class CheckpointableTensorShardingMetadata(
     dtype: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "global_shape", tuple(self.global_shape))
-        object.__setattr__(
-            self,
-            "global_offsets",
-            tuple(tuple(offset) for offset in self.global_offsets),
-        )
-        object.__setattr__(
-            self,
-            "local_offsets",
-            tuple(tuple(offset) for offset in self.local_offsets),
-        )
-        object.__setattr__(
-            self,
-            "local_sizes",
-            tuple(tuple(size) for size in self.local_sizes),
-        )
         self._validate_geometry()
 
     def _validate_geometry(self) -> None:
@@ -160,10 +150,10 @@ class CheckpointableTensorShardingMetadata(
             )
 
         metadata = cls(
-            global_shape=tensor.global_shape,
-            global_offsets=tensor.global_offsets,
-            local_offsets=tensor.local_offsets,
-            local_sizes=tensor.local_sizes,
+            global_shape=tuple(tensor.global_shape),
+            global_offsets=_nested_tuple(tensor.global_offsets),
+            local_offsets=_nested_tuple(tensor.local_offsets),
+            local_sizes=_nested_tuple(tensor.local_sizes),
             dtype=str(tensor.dtype),
         )
         metadata._validate_local_bounds(tuple(tensor.shape))
@@ -202,17 +192,17 @@ class CheckpointableTensorShardingMetadata(
         # Upstream keeps empty chunks so that every rank gets the same number of
         # chunks, which keeps it traceable. Checkpointing needs no tracing, and
         # an empty chunk can share its global offset with a non-empty one, so
-        # list only the non-empty chunks. Untraced, every value is an int.
+        # list only the non-empty chunks.
         chunks = [
-            tuple(tuple(map(int, field)) for field in chunk)
+            chunk
             for chunk in zip(global_offsets, local_offsets, local_sizes)
             if 0 not in chunk[2]
         ]
         return cls(
             global_shape=tuple(dtensor.shape),
-            global_offsets=tuple(chunk[0] for chunk in chunks),
-            local_offsets=tuple(chunk[1] for chunk in chunks),
-            local_sizes=tuple(chunk[2] for chunk in chunks),
+            global_offsets=_nested_tuple([chunk[0] for chunk in chunks]),
+            local_offsets=_nested_tuple([chunk[1] for chunk in chunks]),
+            local_sizes=_nested_tuple([chunk[2] for chunk in chunks]),
             dtype=str(dtensor.dtype),
         )
 
@@ -230,10 +220,10 @@ class CheckpointableTensorShardingMetadata(
     def from_dict(cls, d: dict[str, Any]) -> "CheckpointableTensorShardingMetadata":
         """Create metadata from a serialized dictionary."""
         return cls(
-            global_shape=d["global_shape"],
-            global_offsets=d["global_offsets"],
-            local_offsets=d["local_offsets"],
-            local_sizes=d["local_sizes"],
+            global_shape=tuple(d["global_shape"]),
+            global_offsets=_nested_tuple(d["global_offsets"]),
+            local_offsets=_nested_tuple(d["local_offsets"]),
+            local_sizes=_nested_tuple(d["local_sizes"]),
             dtype=d["dtype"],
         )
 

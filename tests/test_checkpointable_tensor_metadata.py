@@ -20,6 +20,25 @@ from torch_checkpointing.distributed_metadata import GlobalObjectMetadata
 from .resharding_test_utils import dtensor_local_shard, fake_process_group
 
 
+def test_from_tensor_records_annotations_given_as_any_sequences() -> None:
+    tensor = torch.zeros(4, 6)
+    tensor.global_shape = torch.Size([8, 6])
+    tensor.global_offsets = [[4, 0]]
+    tensor.local_offsets = [[0, 0]]
+    tensor.local_sizes = [[4, 6]]
+
+    metadata = CheckpointableTensorShardingMetadata.from_tensor(tensor)
+
+    assert metadata == CheckpointableTensorShardingMetadata(
+        global_shape=(8, 6),
+        global_offsets=((4, 0),),
+        local_offsets=((0, 0),),
+        local_sizes=((4, 6),),
+        dtype="torch.float32",
+    )
+    assert len({metadata, metadata}) == 1
+
+
 def test_checkpointable_tensor_sharding_metadata_serialization_round_trip() -> None:
     metadata = CheckpointableTensorShardingMetadata(
         global_shape=(8, 6),
