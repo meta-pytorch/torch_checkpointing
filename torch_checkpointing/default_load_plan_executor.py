@@ -66,6 +66,9 @@ DEFAULT_READ_CHUNK_BYTES: int = 64 << 20
 # holds one element of any source.
 _MIN_READ_CHUNK_BYTES: int = 16
 
+# A load plan bound to a destination path and a source FQN.
+_BoundLoadPlan = tuple[NestedPath, str, LoadPlan]
+
 __all__ = ["DefaultLoadPlanExecutor", "ReshardingReadStrategy"]
 
 
@@ -172,21 +175,20 @@ def _slice_tensor(
 
 def _validate_source_slice_bounds(
     source_shape: tuple[int, ...],
+    source_fqn: str,
     load_plan: LoadPlan,
 ) -> None:
     if not (
         len(load_plan.src_offsets) == len(load_plan.src_sizes) == len(source_shape)
     ):
-        raise ValueError(
-            f"Load plan rank does not match source tensor {load_plan.src_fqn!r}"
-        )
+        raise ValueError(f"Load plan rank does not match source tensor {source_fqn!r}")
 
     for dimension, (source_size, offset, size) in enumerate(
         zip(source_shape, load_plan.src_offsets, load_plan.src_sizes)
     ):
         if source_size < 0 or offset < 0 or size < 0 or offset + size > source_size:
             raise ValueError(
-                f"Source slice for {load_plan.src_fqn!r} is out of bounds in "
+                f"Source slice for {source_fqn!r} is out of bounds in "
                 f"dimension {dimension}: offset={offset}, size={size}, "
                 f"source_size={source_size}"
             )
@@ -243,27 +245,27 @@ def _validate_load_plan(
             )
 
 
-def _validate_offset_read_source(source: torch.Tensor, load_plan: LoadPlan) -> None:
+def _validate_offset_read_source(
+    source: torch.Tensor, source_fqn: str, load_plan: LoadPlan
+) -> None:
     if type(source) not in (torch.Tensor, torch.nn.Parameter) or not source.is_meta:
-        raise NotImplementedError(f"Source {load_plan.src_fqn!r} is not a plain tensor")
+        raise NotImplementedError(f"Source {source_fqn!r} is not a plain tensor")
     if source.layout is not torch.strided:
         raise NotImplementedError(
-            f"Source {load_plan.src_fqn!r} does not use a strided storage"
+            f"Source {source_fqn!r} does not use a strided storage"
         )
     if source.is_quantized:
-        raise NotImplementedError(f"Source {load_plan.src_fqn!r} is quantized")
-    _validate_source_slice_bounds(tuple(source.shape), load_plan)
+        raise NotImplementedError(f"Source {source_fqn!r} is quantized")
+    _validate_source_slice_bounds(tuple(source.shape), source_fqn, load_plan)
 
 
 def _source_slice_byte_range(
-    source: torch.Tensor, load_plan: LoadPlan
+    source: torch.Tensor, source_fqn: str, load_plan: LoadPlan
 ) -> tuple[int, int]:
     """Return the half-open byte range of a non-empty slice within the file."""
     checkpoint_offset = getattr(source.untyped_storage(), "_checkpoint_offset", None)
     if checkpoint_offset is None:
-        raise NotImplementedError(
-            f"Source {load_plan.src_fqn!r} has no checkpoint offset"
-        )
+        raise NotImplementedError(f"Source {source_fqn!r} has no checkpoint offset")
 
     strides = source.stride()
     first_element = source.storage_offset() + sum(
@@ -385,17 +387,18 @@ def _copy_strided(
 def _copy_source_tensor_slice(
     stream: io.RawIOBase,
     source: torch.Tensor,
+    source_fqn: str,
     load_plan: LoadPlan,
     target: torch.Tensor,
     chunk: torch.Tensor,
 ) -> None:
     """Copy one slice of ``source`` into ``target`` through ``chunk``."""
     source = _unwrap_dtensor(source)
-    _validate_offset_read_source(source, load_plan)
+    _validate_offset_read_source(source, source_fqn, load_plan)
     if target.numel() == 0:
         return
 
-    start, _ = _source_slice_byte_range(source, load_plan)
+    start, _ = _source_slice_byte_range(source, source_fqn, load_plan)
     strides = source.stride()
     if target.dim() == 0:
         target, strides = target.view(1), (1,)
@@ -437,7 +440,8 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
     """Reads each item's source files and copies the planned chunks into its targets.
 
     Items are loaded one after another, in the order given. Within an item,
-    source files are read concurrently.
+    source files are read concurrently. Each target path identifies the source
+    tensor by its canonical FQN; this executor does not remap names.
 
     Each load plan must be a plain copy: ``transpose_dims`` empty or the
     identity, and source and target chunks of the same shape, inside a local,
@@ -556,13 +560,14 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
                 ),
             )
 
-        # Group load plans by source rank
-        plans_by_rank: dict[int, list[tuple[NestedPath, LoadPlan]]] = {}
+        # Group load plans by source rank, resolving the FQN once per path.
+        plans_by_rank: dict[int, list[_BoundLoadPlan]] = {}
         for nested_path, load_plans in nested_path_to_load_plans.items():
+            source_fqn = get_fqn_from_nested_path(nested_path)
             for lp in load_plans:
                 if lp.src_rank not in plans_by_rank:
                     plans_by_rank[lp.src_rank] = []
-                plans_by_rank[lp.src_rank].append((nested_path, lp))
+                plans_by_rank[lp.src_rank].append((nested_path, source_fqn, lp))
         if not plans_by_rank:
             return
 
@@ -594,7 +599,7 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
         source_path: Path,
         source_layouts_by_rank: dict[int, LayoutInfo],
         item_key: str,
-        plans_by_rank: dict[int, list[tuple[NestedPath, LoadPlan]]],
+        plans_by_rank: dict[int, list[_BoundLoadPlan]],
         target_tensors: dict[NestedPath, torch.Tensor],
         storage: Storage,
         file_read_workers: int,
@@ -606,7 +611,7 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
         on_accelerator = any(
             target_tensors[path].device.type != "cpu"
             for rank_plans in plans_by_rank.values()
-            for path, _ in rank_plans
+            for path, _, _ in rank_plans
         )
         caller_stream = torch.accelerator.current_stream() if on_accelerator else None
 
@@ -692,7 +697,7 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
         file_path: Path,
         layout_info: LayoutInfo,
         item_key: str,
-        rank_plans: list[tuple[NestedPath, LoadPlan]],
+        rank_plans: Sequence[_BoundLoadPlan],
         target_tensors: dict[NestedPath, torch.Tensor],
         storage: Storage,
         chunk: torch.Tensor,
@@ -710,8 +715,8 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
             ReadArgs(pre_read_full_file=False, direct_io=True),
         ) as stream:
             serialization_format = layout_info.serialization_format
-            source_fqns = {load_plan.src_fqn for _, load_plan in rank_plans}
             if isinstance(serialization_format, TorchSerialization):
+                source_fqns = {source_fqn for _, source_fqn, _ in rank_plans}
                 _validate_offset_read_archive(stream)
                 metadata = torch.load(
                     stream,  # type: ignore[arg-type]
@@ -734,10 +739,11 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
                     "Unsupported serialization format "
                     f"{type(serialization_format).__name__}"
                 )
-            for path, plan in rank_plans:
+            for path, source_fqn, plan in rank_plans:
                 _copy_source_tensor_slice(
                     stream,
-                    source_tensors[plan.src_fqn],
+                    source_tensors[source_fqn],
+                    source_fqn,
                     plan,
                     _slice_tensor(target_tensors[path], plan.offsets, plan.sizes),
                     chunk,
@@ -748,7 +754,7 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
         file_path: Path,
         layout_info: LayoutInfo,
         item_key: str,
-        rank_plans: list[tuple[NestedPath, LoadPlan]],
+        rank_plans: Sequence[_BoundLoadPlan],
         storage: Storage,
     ) -> list[tuple[NestedPath, LoadPlan, torch.Tensor]]:
         """Read the source data every plan needs by loading the full file."""
@@ -773,11 +779,11 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
 
         flattened = _flatten_state_dict(item_key, loaded_data)
         source_slices = []
-        for path, plan in rank_plans:
-            source = _unwrap_dtensor(flattened[plan.src_fqn])
+        for path, source_fqn, plan in rank_plans:
+            source = _unwrap_dtensor(flattened[source_fqn])
             # Offset reads validate this before reading. Validate here too because
             # slicing silently clamps out-of-bounds ranges.
-            _validate_source_slice_bounds(tuple(source.shape), plan)
+            _validate_source_slice_bounds(tuple(source.shape), source_fqn, plan)
             source_slices.append(
                 (path, plan, _slice_tensor(source, plan.src_offsets, plan.src_sizes))
             )

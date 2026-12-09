@@ -198,18 +198,17 @@ def test_generate_load_plans_reads_each_block_once_from_the_lowest_rank() -> Non
             offsets=(start, 0),
             sizes=(stop - start, 6),
             src_rank=rank,
-            src_fqn="weight",
             src_offsets=(src_start, 0),
             src_sizes=(stop - start, 6),
         )
 
     assert info.nested_path_to_load_plans == {
-        ("weight",): [
+        ("weight",): (
             plan(4, 6, rank=0, src_start=1),
             plan(2, 4, rank=1, src_start=0),
             plan(0, 2, rank=2, src_start=0),
             plan(6, 8, rank=2, src_start=6),
-        ]
+        )
     }
 
 

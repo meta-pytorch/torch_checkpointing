@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Iterator
+from dataclasses import FrozenInstanceError
 from typing import Any
 
 import pytest
@@ -52,10 +53,15 @@ def _plan() -> LoadPlan:
         offsets=(0,),
         sizes=(1,),
         src_rank=0,
-        src_fqn="weight",
         src_offsets=(0,),
         src_sizes=(1,),
     )
+
+
+def test_load_plan_cannot_be_modified() -> None:
+    plan = _plan()
+    with pytest.raises(FrozenInstanceError):
+        plan.src_rank = 1  # pyrefly: ignore[read-only]
 
 
 def test_resharding_info_requires_a_target_tensor_for_each_planned_path() -> None:

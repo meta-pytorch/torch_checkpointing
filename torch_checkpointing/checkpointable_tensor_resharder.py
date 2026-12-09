@@ -31,7 +31,6 @@ from .checkpointable import CheckpointableTensor
 from .checkpointable_tensor_metadata import CheckpointableTensorShardingMetadata
 from .distributed_metadata import DistributedItemMetadata, ShardingMetadata
 from .resharding import LoadPlan, Resharder, ReshardingInfo
-from .resharding_utils import get_fqn_from_nested_path
 from .tensor_chunk import TensorSlice
 from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
@@ -113,7 +112,6 @@ def _to_local(
 
 
 def _plan_shard(
-    fqn: str,
     target_slice: TensorSlice,
     target_offset: tuple[int, ...],
     sources: list[_SourceShard],
@@ -147,7 +145,6 @@ def _plan_shard(
                     offsets=_to_local(starts, target_slice, target_offset),
                     sizes=sizes,
                     src_rank=rank,
-                    src_fqn=fqn,
                     src_offsets=_to_local(starts, source_slice, source_offset),
                     src_sizes=sizes,
                 )
@@ -284,7 +281,7 @@ class CheckpointableTensorResharder(Resharder):
             the source cannot fill, are non-reshardable.
         """
         targets = self.resolve_targets(item_key, target)
-        load_plans: dict[NestedPath, list[LoadPlan]] = {}
+        load_plans: dict[NestedPath, tuple[LoadPlan, ...]] = {}
         non_reshardable_paths: list[NestedPath] = []
         for nested_path in dict.fromkeys([*targets, *target_metadata]):
             target_sharding = target_metadata.get(nested_path)
@@ -297,7 +294,7 @@ class CheckpointableTensorResharder(Resharder):
             if plans is None:
                 non_reshardable_paths.append(nested_path)
             elif plans:
-                load_plans[nested_path] = plans
+                load_plans[nested_path] = tuple(plans)
         return ReshardingInfo(
             nested_path_to_load_plans=load_plans,
             non_reshardable_paths=non_reshardable_paths,
@@ -337,10 +334,9 @@ class CheckpointableTensorResharder(Resharder):
                 (rank, global_slice, offset) for global_slice, offset in _shards(saved)
             )
 
-        fqn = get_fqn_from_nested_path(nested_path)
         plans: list[LoadPlan] = []
         for global_slice, offset in _shards(target_sharding):
-            shard_plans = _plan_shard(fqn, global_slice, offset, sources)
+            shard_plans = _plan_shard(global_slice, offset, sources)
             if shard_plans is None:
                 logger.warning(
                     "Saved shards of path %s do not cover its target slice %s",

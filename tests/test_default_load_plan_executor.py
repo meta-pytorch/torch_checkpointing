@@ -8,7 +8,7 @@ import io
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -197,8 +197,8 @@ def _load_second_half(
 
 
 def _execute_load_plans(
-    load_plans: dict[NestedPath, list[LoadPlan]],
-    target: dict[str, torch.Tensor],
+    load_plans: Mapping[NestedPath, Sequence[LoadPlan]],
+    target: Mapping[str, torch.Tensor] | Mapping[NestedPath, torch.Tensor],
     source_layouts: dict[int, LayoutInfo],
     storage: Any,
     *,
@@ -212,7 +212,8 @@ def _execute_load_plans(
                 nested_path_to_load_plans=load_plans,
                 non_reshardable_paths=[],
                 nested_path_to_target_tensors={
-                    (name,): tensor for name, tensor in target.items()
+                    (name,) if isinstance(name, str) else name: tensor
+                    for name, tensor in target.items()
                 },
             )
         },
@@ -237,7 +238,6 @@ def _source_load_plan(
         offsets=tuple(0 for _ in src_sizes),
         sizes=src_sizes,
         src_rank=0,
-        src_fqn="model.weight",
         src_offsets=src_offsets,
         src_sizes=src_sizes,
     )
@@ -262,6 +262,7 @@ def test_validate_source_slice_bounds_rejects_invalid_geometry(
     with pytest.raises(ValueError, match=match):
         _validate_source_slice_bounds(
             source_shape,
+            "model.weight",
             _source_load_plan(src_offsets, src_sizes),
         )
 
@@ -280,6 +281,7 @@ def test_validate_source_slice_bounds_accepts_boundary_geometry(
 ) -> None:
     _validate_source_slice_bounds(
         source_shape,
+        "model.weight",
         _source_load_plan(src_offsets, src_sizes),
     )
 
@@ -289,18 +291,20 @@ def test_full_file_read_rejects_out_of_bounds_plan() -> None:
     torch.save({"model": {"weight": torch.arange(8)}}, checkpoint)
     path = Path("checkpoint.pt")
 
-    with pytest.raises(ValueError, match="out of bounds in dimension 0"):
-        DefaultLoadPlanExecutor()._read_source_slices_with_full_file_read(
-            path,
-            LayoutInfo(str(path), TorchSerialization()),
-            "model",
-            [
-                (
-                    ("model", "weight"),
-                    _source_load_plan(src_offsets=(7,), src_sizes=(2,)),
-                )
-            ],
-            _TrackingStorage(path, checkpoint.getvalue()),  # type: ignore[arg-type]
+    with pytest.raises(
+        ValueError,
+        match=r"Source slice for 'model\.weight' is out of bounds in dimension 0",
+    ):
+        _execute_load_plans(
+            {
+                ("model", "weight"): [
+                    _source_load_plan(src_offsets=(7,), src_sizes=(2,))
+                ]
+            },
+            {("model", "weight"): torch.zeros(2)},
+            {0: LayoutInfo(str(path), TorchSerialization())},
+            _TrackingStorage(path, checkpoint.getvalue()),
+            read_strategy=ReshardingReadStrategy.FULL_FILE,
         )
 
 
@@ -401,7 +405,6 @@ def test_full_file_strategy_loads_dotted_safetensors() -> None:
         offsets=(0,),
         sizes=(4,),
         src_rank=0,
-        src_fqn=fqn,
         src_offsets=(4,),
         src_sizes=(4,),
     )
@@ -440,31 +443,124 @@ def test_auto_uses_offset_reads_for_safetensors(device: str) -> None:
     path = Path("model.safetensors")
     checkpoint_data = serialize_safetensors({"weight": source})
     storage = _TrackingStorage(path, checkpoint_data)
-    plan = LoadPlan(
-        offsets=(0,),
-        sizes=tuple(source.shape),
-        src_rank=0,
-        src_fqn="weight",
-        src_offsets=(0,),
-        src_sizes=tuple(source.shape),
-    )
-    target = {
-        "first": torch.empty_like(source, device=device),
-        "second": torch.empty_like(source, device=device),
-    }
+    target = torch.empty_like(source, device=device)
     span_bytes = source.numel() * source.element_size()
     assert span_bytes < len(checkpoint_data) <= 2 * span_bytes
 
     _execute_load_plans(
-        {("first",): [plan], ("second",): [plan]},
-        target,
+        {("weight",): [_whole_source_plan(source)]},
+        {"weight": target},
         {0: LayoutInfo(str(path), SafetensorsSerialization())},
         storage,
     )
 
-    torch.testing.assert_close(target["first"].cpu(), source)
-    torch.testing.assert_close(target["second"].cpu(), source)
+    torch.testing.assert_close(target.cpu(), source)
     assert storage.read_args == [ReadArgs(pre_read_full_file=False, direct_io=True)]
+
+
+@pytest.mark.parametrize(
+    ("serialization", "read_strategy"),
+    [
+        pytest.param(
+            TorchSerialization(), ReshardingReadStrategy.OFFSET, id="pt-offset"
+        ),
+        pytest.param(
+            TorchSerialization(), ReshardingReadStrategy.FULL_FILE, id="pt-full-file"
+        ),
+        pytest.param(
+            TorchSerialization(), ReshardingReadStrategy.AUTO, id="pt-auto-fallback"
+        ),
+        pytest.param(
+            SafetensorsSerialization(),
+            ReshardingReadStrategy.OFFSET,
+            id="safetensors-offset",
+        ),
+        pytest.param(
+            SafetensorsSerialization(),
+            ReshardingReadStrategy.FULL_FILE,
+            id="safetensors-full-file",
+        ),
+    ],
+)
+def test_shared_load_plans_read_distinct_sources(
+    serialization: TorchSerialization | SafetensorsSerialization,
+    read_strategy: ReshardingReadStrategy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = torch.arange(8.0)
+    second = first + 100
+    if isinstance(serialization, TorchSerialization):
+        path = Path("model.pt")
+        checkpoint = io.BytesIO()
+        torch.save(
+            {"layers": [{"weight": first}], "layers.1.weight": second}, checkpoint
+        )
+        data = checkpoint.getvalue()
+    else:
+        path = Path("model.safetensors")
+        data = serialize_safetensors(
+            {"layers.0.weight": first, "layers.1.weight": second}
+        )
+    if read_strategy is ReshardingReadStrategy.AUTO:
+        monkeypatch.setattr(torch.Tensor, "is_quantized", property(lambda t: t.is_meta))
+
+    first_path: NestedPath = ("layers", 0, "weight")
+    second_path: NestedPath = ("layers.1.weight",)
+    shared_plans = (_source_load_plan(src_offsets=(2,), src_sizes=(4,)),)
+    target = {first_path: torch.empty(4), second_path: torch.empty(4)}
+    storage = _TrackingStorage(path, data)
+
+    _execute_load_plans(
+        dict.fromkeys(target, shared_plans),
+        target,
+        {0: LayoutInfo(str(path), serialization)},
+        storage,
+        read_strategy=read_strategy,
+        read_chunk_bytes=64,
+    )
+
+    torch.testing.assert_close(target[first_path], first[2:6])
+    torch.testing.assert_close(target[second_path], second[2:6])
+    offset_read = ReadArgs(pre_read_full_file=False, direct_io=True)
+    full_read = ReadArgs(
+        pre_read_full_file=False,
+        known_size_bytes=len(data)
+        if isinstance(serialization, TorchSerialization)
+        else None,
+    )
+    assert (
+        storage.read_args
+        == {
+            ReshardingReadStrategy.OFFSET: [offset_read],
+            ReshardingReadStrategy.FULL_FILE: [full_read],
+            ReshardingReadStrategy.AUTO: [offset_read, full_read],
+        }[read_strategy]
+    )
+
+
+@pytest.mark.parametrize(
+    "read_strategy", [ReshardingReadStrategy.OFFSET, ReshardingReadStrategy.FULL_FILE]
+)
+def test_torch_source_fqn_collisions_are_rejected(
+    read_strategy: ReshardingReadStrategy,
+) -> None:
+    path = Path("model.pt")
+    checkpoint = io.BytesIO()
+    torch.save(
+        {"layer.weight": torch.ones(4), "layer": {"weight": torch.ones(4)}}, checkpoint
+    )
+    target = torch.zeros(4)
+
+    with pytest.raises(ValueError, match=r"FQN collision.*layer\.weight"):
+        _execute_load_plans(
+            {("layer.weight",): [_copy_plan()]},
+            {"layer.weight": target},
+            {0: LayoutInfo(str(path), TorchSerialization())},
+            _TrackingStorage(path, checkpoint.getvalue()),
+            read_strategy=read_strategy,
+        )
+
+    torch.testing.assert_close(target, torch.zeros(4))
 
 
 def test_load_preserves_conjugate_view_in_offset_slice() -> None:
@@ -666,7 +762,6 @@ def test_auto_falls_back_to_full_file_reads_per_unsupported_file(
             offsets=(rank * 4,),
             sizes=(4,),
             src_rank=rank,
-            src_fqn="selected",
             src_offsets=(0,),
             src_sizes=(4,),
         )
@@ -738,7 +833,6 @@ def test_full_file_reads_run_one_at_a_time_on_the_calling_thread() -> None:
             offsets=(rank * 4,),
             sizes=(4,),
             src_rank=rank,
-            src_fqn="selected",
             src_offsets=(0,),
             src_sizes=(4,),
         )
@@ -842,7 +936,6 @@ def test_reads_source_files_concurrently() -> None:
             offsets=(rank * 4,),
             sizes=(4,),
             src_rank=rank,
-            src_fqn="weight",
             src_offsets=(0,),
             src_sizes=(4,),
         )
@@ -928,7 +1021,6 @@ def test_concurrent_reads_of_many_tensors_fill_shared_targets(
                 offsets=target_offsets[name](rank),
                 sizes=(rows, cols),
                 src_rank=rank,
-                src_fqn=name,
                 src_offsets=(0, 0),
                 src_sizes=(rows, cols),
             )
@@ -972,7 +1064,6 @@ def test_copies_follow_pending_work_on_the_callers_stream() -> None:
         offsets=(0,),
         sizes=tuple(source.shape),
         src_rank=0,
-        src_fqn="weight",
         src_offsets=(0,),
         src_sizes=tuple(source.shape),
     )
@@ -1019,12 +1110,14 @@ def test_copies_follow_pending_work_on_the_callers_stream() -> None:
         ),
     ],
 )
-def test_aliased_targets_load_once_from_the_last_path(device: str) -> None:
+def test_aliased_targets_load_once_from_the_last_path(
+    device: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """Two files fill paths that share one tensor; the last path wins, as serially."""
     paths = [Path(f"model_{rank}.safetensors") for rank in range(2)]
     files = {
-        path: serialize_safetensors({"weight": torch.full((4,), float(rank + 1))})
-        for rank, path in enumerate(paths)
+        paths[0]: serialize_safetensors({"second": torch.full((4,), 1.0)}),
+        paths[1]: serialize_safetensors({"first": torch.full((4,), 2.0)}),
     }
     tied = torch.zeros(4, device=device)
     storage = _MultiFileTrackingStorage(files)
@@ -1035,7 +1128,6 @@ def test_aliased_targets_load_once_from_the_last_path(device: str) -> None:
                     offsets=(0,),
                     sizes=(4,),
                     src_rank=rank,
-                    src_fqn="weight",
                     src_offsets=(0,),
                     src_sizes=(4,),
                 )
@@ -1054,14 +1146,15 @@ def test_aliased_targets_load_once_from_the_last_path(device: str) -> None:
     torch.testing.assert_close(tied.cpu(), torch.full((4,), 1.0))
     # The dropped path's file is never read, so no concurrent write can race.
     assert {path for path, _ in storage.reads} == {paths[0]}
+    assert "first -> second" in caplog.text
 
 
 def test_aliased_targets_disable_concurrent_reads() -> None:
     """With any aliased targets, every file is read by the same single worker."""
     paths = [Path(f"model_{rank}.safetensors") for rank in range(3)]
     files = {
-        path: serialize_safetensors({"weight": torch.full((4,), float(rank + 1))})
-        for rank, path in enumerate(paths)
+        path: serialize_safetensors({name: torch.full((4,), float(rank + 1))})
+        for rank, (path, name) in enumerate(zip(paths, ("second", "first", "other")))
     }
     read_threads = []
 
@@ -1086,7 +1179,6 @@ def test_aliased_targets_disable_concurrent_reads() -> None:
                     offsets=(0,),
                     sizes=(4,),
                     src_rank=rank,
-                    src_fqn="weight",
                     src_offsets=(0,),
                     src_sizes=(4,),
                 )
@@ -1125,7 +1217,6 @@ def _whole_source_plan(source: torch.Tensor) -> LoadPlan:
         offsets=(0,) * source.dim(),
         sizes=tuple(source.shape),
         src_rank=0,
-        src_fqn="weight",
         src_offsets=(0,) * source.dim(),
         src_sizes=tuple(source.shape),
     )
@@ -1213,7 +1304,6 @@ def test_strided_slice_streams_through_chunks_in_whole_rows(
         offsets=offsets,
         sizes=sizes,
         src_rank=0,
-        src_fqn="weight",
         src_offsets=src_offsets,
         src_sizes=sizes,
     )
@@ -1297,7 +1387,9 @@ def test_offset_reads_leave_no_host_memory_pinned() -> None:
             {("rows",): [plan], ("columns",): [plan]},
             target,
             {0: LayoutInfo(str(path), SafetensorsSerialization())},
-            _TrackingStorage(path, serialize_safetensors({"weight": source})),
+            _TrackingStorage(
+                path, serialize_safetensors({"rows": source, "columns": source.clone()})
+            ),
             file_read_workers=3,
         )
 
@@ -1327,12 +1419,11 @@ def _one_safetensors_file_storage() -> _MultiFileTrackingStorage:
 
 
 def _copy_plan(**changes: Any) -> LoadPlan:
-    """A plan copying all of the source tensor ``weight`` into a 4-element target."""
+    """A plan copying a whole 4-element source tensor into its target."""
     plan = LoadPlan(
         offsets=(0,),
         sizes=(4,),
         src_rank=0,
-        src_fqn="weight",
         src_offsets=(0,),
         src_sizes=(4,),
     )

@@ -721,15 +721,21 @@ def generate_load_plans(
 
 Return a `ReshardingInfo` with:
 
-- `nested_path_to_load_plans` — for each target path, the `LoadPlan`s that fill
-  it. A plan copies the chunk at `src_offsets`/`src_sizes` of tensor `src_fqn` in
-  source `src_rank`'s file into the chunk at `offsets`/`sizes` of the target.
+- `nested_path_to_load_plans` — for each target path, the ordered sequence of
+  frozen `LoadPlan`s that fill it. A plan copies the chunk at
+  `src_offsets`/`src_sizes` in source `src_rank`'s file into the chunk at
+  `offsets`/`sizes` of the target. The default executor derives the source
+  tensor's FQN from the target's `NestedPath`; the plan itself contains no path.
+  Built-in resharders return tuples; custom resharders may also return lists.
 - `nested_path_to_target_tensors` — the tensor each planned path writes into, normally all of
   `resolve_targets`. Every planned path needs one (construction rejects a plan
   without one); paths without plans may have one and are not written.
 - `non_reshardable_paths` — the paths you could not plan.
 
-Do not read checkpoint data or modify `target` here.
+Do not read checkpoint data or modify `target` here. The built-in resharders
+and default executor do not remap source names. A future remapping API could
+bind each target path to ordered batches of plans, each with its own source
+name, without putting names in `LoadPlan`.
 
 ### Optional: `resolve_targets`
 

@@ -14,6 +14,7 @@ maps to target tensors when distributed configurations differ; a
 """
 
 import abc
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,20 +29,19 @@ from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
 
 
-@dataclass
+@dataclass(frozen=True)
 class LoadPlan:
-    """
-    Describes how to fill a chunk of a target tensor with data from a source checkpoint.
+    """Describe a copy between chunks without naming either tensor.
 
-    This dataclass contains the coordinates needed to read data from source checkpoints
-    and copy it to the correct location in the target tensor.
+    The plan specifies a source rank and local tensor coordinates. The default
+    executor uses the enclosing path to find the bound target tensor and the
+    same-named source tensor in the checkpoint file.
 
     Attributes:
         offsets: Position of the chunk inside the target tensor that
             ``ReshardingInfo.nested_path_to_target_tensors`` binds to the plan's path.
         sizes: Shape of the chunk inside that target tensor.
         src_rank: Source rank identifying which checkpoint file to read from.
-        src_fqn: Fully qualified name of the source tensor to read.
         src_offsets: Position of the chunk inside the source tensor.
         src_sizes: Shape of the chunk inside the source tensor.
         src_dtype: Canonical source tensor dtype, such as ``torch.float16``.
@@ -55,7 +55,6 @@ class LoadPlan:
 
     # Source chunk info
     src_rank: int
-    src_fqn: str
     src_offsets: tuple[int, ...]
     src_sizes: tuple[int, ...]
 
@@ -76,8 +75,9 @@ class ReshardingInfo:
     The load plans for one checkpoint item, bound to the tensors they fill.
 
     Attributes:
-        nested_path_to_load_plans: Dictionary mapping NestedPaths to lists of LoadPlan
-            objects describing how to load and reshard from source to target.
+        nested_path_to_load_plans: Ordered plans for each target path. The default
+            executor also derives the source tensor's FQN from that path. Built-in
+            resharders use tuples; executors treat all sequences as read-only.
         non_reshardable_paths: List of NestedPaths that could not be resharded.
         nested_path_to_target_tensors: The tensor each planned path loads into; plan
             coordinates are in its shape. Every path of
@@ -85,7 +85,7 @@ class ReshardingInfo:
             have one too, and are not written.
     """
 
-    nested_path_to_load_plans: dict[NestedPath, list[LoadPlan]]
+    nested_path_to_load_plans: Mapping[NestedPath, Sequence[LoadPlan]]
     non_reshardable_paths: list[NestedPath]
     # Left out of repr and ==: printing tensors dumps their data, and comparing
     # them is elementwise rather than a bool.

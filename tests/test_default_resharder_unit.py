@@ -224,6 +224,7 @@ def test_generate_load_plans_resolves_source_ranks_without_mesh_tensor(
     )
 
     assert info.non_reshardable_paths == []
+    assert isinstance(info.nested_path_to_load_plans[("weight",)], tuple)
     plans = sorted(
         info.nested_path_to_load_plans[("weight",)], key=lambda p: p.src_rank
     )
@@ -232,7 +233,6 @@ def test_generate_load_plans_resolves_source_ranks_without_mesh_tensor(
             offsets=(2 * rank, 0),
             sizes=(2, 8),
             src_rank=rank,
-            src_fqn="weight",
             src_offsets=(0, 0),
             src_sizes=(2, 8),
         )
@@ -272,6 +272,26 @@ def test_generate_load_plans_binds_planned_paths_to_their_target_tensors() -> No
     assert info.nested_path_to_load_plans.keys() == {("weight",)}
     assert info.non_reshardable_paths == [("unsaved",)]
     assert info.nested_path_to_target_tensors[("weight",)] is weight
+
+
+def test_generate_load_plans_rejects_colliding_fqns() -> None:
+    paths: list[NestedPath] = [("layer.weight",), ("layer", "weight")]
+    metadata = _replicated((2,))
+    source = DistributedItemMetadata(
+        nested_path_to_metadata={
+            path: [GlobalObjectMetadata(sharding_metadata=metadata, ranks=(0,))]
+            for path in paths
+        },
+        rank_to_layout_info={0: None},
+    )
+
+    with pytest.raises(ValueError, match=r"FQN collision.*layer\.weight"):
+        DefaultResharder().generate_load_plans(
+            "model",
+            {"layer.weight": torch.zeros(2), "layer": {"weight": torch.zeros(2)}},
+            dict.fromkeys(paths, metadata),
+            source,
+        )
 
 
 @dataclass
@@ -560,7 +580,7 @@ def _plan(
     rank: int,
     target_sharding: DTensorShardingMetadata,
     source_sharding: DTensorShardingMetadata,
-) -> tuple[dict[NestedPath, list[LoadPlan]], list[NestedPath]]:
+) -> tuple[dict[NestedPath, tuple[LoadPlan, ...]], list[NestedPath]]:
     """Plan loading ``source_sharding``'s checkpoint of ``("weight",)`` as ``rank``."""
     source_ranks = tuple(range(math.prod(source_sharding.mesh_spec.mesh_shape)))
     source = DistributedItemMetadata(
@@ -687,7 +707,6 @@ def _single_offset_plans(
                 offsets=tuple(s - o for s, o in zip(starts, target_offset)),
                 sizes=sizes,
                 src_rank=src_rank,
-                src_fqn="weight",
                 src_offsets=tuple(s - o for s, o in zip(starts, src_offset)),
                 src_sizes=sizes,
                 transpose_dims=(),
@@ -746,6 +765,6 @@ def test_load_plans_without_strided_shard_match_single_offset_plans(
     target_sharding = _sharding(*target_layout)
     for rank in range(math.prod(target_sharding.mesh_spec.mesh_shape)):
         plans, _ = _plan(monkeypatch, rank, target_sharding, source_sharding)
-        assert plans.get(("weight",), []) == _single_offset_plans(
-            rank, target_sharding, source_sharding
+        assert plans.get(("weight",), ()) == tuple(
+            _single_offset_plans(rank, target_sharding, source_sharding)
         ), f"rank {rank}"

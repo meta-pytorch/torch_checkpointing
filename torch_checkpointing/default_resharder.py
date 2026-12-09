@@ -66,7 +66,6 @@ from .resharding import (
 from .resharding_utils import (
     convert_nested_path_dict_to_fqn,
     deduplicate_source_chunks,
-    get_fqn_from_nested_path,
 )
 from .tensor_chunk import TensorChunk, TensorSlice
 from .types import CheckpointPath, NestedPath
@@ -283,7 +282,6 @@ def _local_offset_of(global_slice: TensorSlice, chunk: TensorChunk) -> tuple[int
 
 
 def _load_plans_between_chunks(
-    fqn: str,
     src_rank: int,
     src_chunks: tuple[TensorChunk, ...],
     targets: Sequence[tuple[TensorChunk, TensorSlice]],
@@ -291,7 +289,6 @@ def _load_plans_between_chunks(
     """One LoadPlan for each overlap between a source chunk and a target chunk.
 
     Args:
-        fqn: FQN of the tensor in the source checkpoint.
         src_rank: Rank whose local tensor holds ``src_chunks``.
         src_chunks: Chunks of the source rank's local tensor.
         targets: Chunks of the target rank's local tensor, each with the slice
@@ -314,7 +311,6 @@ def _load_plans_between_chunks(
                     offsets=_local_offset_of(intersection, target_chunk),
                     sizes=sizes,
                     src_rank=src_rank,
-                    src_fqn=fqn,
                     src_offsets=_local_offset_of(intersection, src_chunk),
                     src_sizes=sizes,
                     transpose_dims=(),
@@ -431,7 +427,7 @@ class DefaultResharder(Resharder):
         self,
         target_metadata: dict[NestedPath, ShardingMetadata],
         source_metadata: DistributedItemMetadata,
-    ) -> tuple[dict[NestedPath, list[LoadPlan]], list[NestedPath]]:
+    ) -> tuple[dict[NestedPath, tuple[LoadPlan, ...]], list[NestedPath]]:
         """Generate load plans by computing chunk mappings between source and target.
 
         For each NestedPath in target_metadata:
@@ -469,7 +465,6 @@ class DefaultResharder(Resharder):
             target_chunks = _local_chunks(target_sharding, current_rank)
             targets = [(chunk, chunk.global_slice) for chunk in target_chunks]
 
-            fqn = get_fqn_from_nested_path(nested_path)
             param_load_plans: list[LoadPlan] = []
             path_is_reshardable = True
 
@@ -492,7 +487,7 @@ class DefaultResharder(Resharder):
                     seen_source_chunks.add(src_chunks)
 
                     param_load_plans.extend(
-                        _load_plans_between_chunks(fqn, src_rank, src_chunks, targets)
+                        _load_plans_between_chunks(src_rank, src_chunks, targets)
                     )
 
             if path_is_reshardable:
@@ -504,14 +499,15 @@ class DefaultResharder(Resharder):
                     )
                     non_reshardable_paths.append(nested_path)
 
-        # Apply deduplicate_source_chunks to minimize source ranks
+        # Check for collisions before deduplicating candidates by FQN and slice.
         if result:
             fqn_keyed_result, fqn_to_path = convert_nested_path_dict_to_fqn(result)
             optimized_str_result, _selected_ranks = deduplicate_source_chunks(
                 fqn_keyed_result
             )
-            result = {
-                fqn_to_path[fqn]: plans for fqn, plans in optimized_str_result.items()
-            }
+            return {
+                fqn_to_path[fqn]: tuple(plans)
+                for fqn, plans in optimized_str_result.items()
+            }, non_reshardable_paths
 
-        return result, non_reshardable_paths
+        return {}, non_reshardable_paths

@@ -11,6 +11,7 @@ Utility helpers shared by resharding implementations.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, TypeVar
 
 import torch
@@ -120,8 +121,8 @@ def deduplicate_source_chunks(
 
 def dedupe_aliased_targets(
     targets: dict[_K, Any],
-    load_plans: dict[_K, _V],
-) -> tuple[dict[_K, Any], dict[_K, _V], list[tuple[_K, _K]]]:
+    load_plans: Mapping[_K, _V],
+) -> tuple[dict[_K, Any], Mapping[_K, _V], list[tuple[_K, _K]]]:
     """Drop keys whose target tensor aliases another key's target tensor.
 
     When two keys reference the same tensor (tied weights, or a parameter also
