@@ -69,6 +69,37 @@ def test_plain_subclass_gets_value_equality_and_hash_from_pack() -> None:
     assert len({first: 0, second: 1, other: 2}) == 2
 
 
+def test_v2_pickle_reuses_group_lists_across_paths_and_items() -> None:
+    weight = GlobalObjectMetadata(_PlainMetadata((2, 3)), (0,))
+    other = GlobalObjectMetadata(_PlainMetadata((3, 2)), (0,))
+    shared = [weight]
+    source = DistributedMetadata(
+        {
+            "model": DistributedItemMetadata(
+                {("a",): shared, ("b",): shared}, {0: None}
+            ),
+            "optimizer": DistributedItemMetadata(
+                {("slot",): shared, ("other",): [other]}, {0: None}
+            ),
+        },
+        world_size=1,
+    )
+
+    wire = pickle.loads(pickle.dumps(source.to_dict()))
+    restored = DistributedMetadata.from_dict(wire)
+
+    assert wire["version"] == "2.0"
+    model = wire["metadata"]["model"]["nested_path_to_metadata"]
+    optimizer = wire["metadata"]["optimizer"]["nested_path_to_metadata"]
+    assert model['["a"]'] is model['["b"]'] is optimizer['["slot"]']
+    assert model['["a"]'] == [weight.to_dict()]
+    assert restored == source
+    paths = restored.metadata["model"].nested_path_to_metadata
+    slots = restored.metadata["optimizer"].nested_path_to_metadata
+    assert paths[("a",)] is paths[("b",)] is slots[("slot",)]
+    assert slots[("slot",)] is not slots[("other",)]
+
+
 def test_unpickled_device_mesh_spec_is_the_interned_spec() -> None:
     spec = get_device_mesh_spec("cpu", (2, 2), (0, 2, 1, 3), ("dp", "tp"))
     hash(spec)

@@ -255,14 +255,22 @@ class DistributedItemMetadata:
         return set(self.nested_path_to_metadata.keys())
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary for serialization."""
+        """Convert one item to the v2 wire format."""
+        return self._to_dict({})
+
+    def _to_dict(
+        self, packed_groups: dict[int, list[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        # A group list can be shared across different paths and items. The
+        # source metadata keeps every list alive until the whole file is packed.
+        paths: dict[str, list[dict[str, Any]]] = {}
+        for path, groups in self.nested_path_to_metadata.items():
+            packed = packed_groups.get(id(groups))
+            if packed is None:
+                packed = packed_groups[id(groups)] = [g.to_dict() for g in groups]
+            paths[_serialize_nested_path(path)] = packed
         return {
-            "nested_path_to_metadata": {
-                _serialize_nested_path(nested_path): [
-                    group.to_dict() for group in groups
-                ]
-                for nested_path, groups in self.nested_path_to_metadata.items()
-            },
+            "nested_path_to_metadata": paths,
             "rank_to_layout_info": {
                 rank: (layout_info.to_dict() if layout_info is not None else None)
                 for rank, layout_info in self.rank_to_layout_info.items()
@@ -271,13 +279,21 @@ class DistributedItemMetadata:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "DistributedItemMetadata":
-        """Create from dictionary representation."""
-        nested_path_to_metadata = {
-            _deserialize_nested_path(nested_path_str): [
-                GlobalObjectMetadata.from_dict(group) for group in groups
-            ]
-            for nested_path_str, groups in d["nested_path_to_metadata"].items()
-        }
+        """Decode one item from the v2 wire format."""
+        return cls._from_dict(d, {})
+
+    @classmethod
+    def _from_dict(
+        cls, d: dict[str, Any], decoded_groups: dict[int, list[GlobalObjectMetadata]]
+    ) -> "DistributedItemMetadata":
+        paths: dict[NestedPath, list[GlobalObjectMetadata]] = {}
+        for path, packed in d["nested_path_to_metadata"].items():
+            groups = decoded_groups.get(id(packed))
+            if groups is None:
+                groups = decoded_groups[id(packed)] = [
+                    GlobalObjectMetadata.from_dict(g) for g in packed
+                ]
+            paths[_deserialize_nested_path(path)] = groups
         rank_to_layout_info = {
             int(rank): (
                 LayoutInfo.from_dict(layout_dict) if layout_dict is not None else None
@@ -285,7 +301,7 @@ class DistributedItemMetadata:
             for rank, layout_dict in d["rank_to_layout_info"].items()
         }
         return cls(
-            nested_path_to_metadata=nested_path_to_metadata,
+            nested_path_to_metadata=paths,
             rank_to_layout_info=rank_to_layout_info,
         )
 
@@ -375,15 +391,16 @@ class DistributedMetadata:
         """
         Convert the metadata to a dictionary for serialization.
 
-        Serializes in v3.0 format with nested structure.
+        Serializes in the v2.0 grouped format.
 
         Returns:
             A dictionary representation of the metadata.
         """
         event_logger = EventLogger()
+        packed_groups: dict[int, list[dict[str, Any]]] = {}
         result: dict[str, Any] = {
             "metadata": {
-                item_key: item_metadata.to_dict()
+                item_key: item_metadata._to_dict(packed_groups)
                 for item_key, item_metadata in self.metadata.items()
             },
             "world_size": self.world_size,
@@ -415,9 +432,9 @@ class DistributedMetadata:
         version = d.get("version", "1.0")
 
         if version == "2.0":
-            # v2.0 format - grouped by item_key with DistributedItemMetadata
+            decoded_groups: dict[int, list[GlobalObjectMetadata]] = {}
             metadata = {
-                item_key: DistributedItemMetadata.from_dict(item_dict)
+                item_key: DistributedItemMetadata._from_dict(item_dict, decoded_groups)
                 for item_key, item_dict in d["metadata"].items()
             }
         else:
