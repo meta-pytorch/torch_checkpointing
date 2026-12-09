@@ -5,16 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
 from safetensors.torch import save_file
-from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import distribute_tensor, Replicate
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 from torch_checkpointing import default_load_plan_executor as _executor
 from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
@@ -22,7 +20,11 @@ from torch_checkpointing.checkpoint_layout import (
     TorchSerialization,
 )
 from torch_checkpointing.checkpoint_manager import CheckpointManager
+from torch_checkpointing.checkpointable_tensor_resharder import (
+    CheckpointableTensorResharder,
+)
 from torch_checkpointing.default_resharder import DefaultResharder
+from torch_checkpointing.distributed_metadata import UnannotatedTensorShardingMetadata
 from torch_checkpointing.dtensor_metadata import (
     DeviceMeshSpec,
     DTensorShardingMetadata,
@@ -37,30 +39,38 @@ from torch_checkpointing.metadata_serialization import (
     RankAddressableDistributedMetadataFormat,
     TorchDistributedMetadataFormat,
 )
+from torch_checkpointing.resharding import Resharder
 from torch_checkpointing.safetensors_metadata import SafetensorsFileMetadata
 from torch_checkpointing.schema import ItemSpec
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 
-from .resharding_test_utils import plan_and_execute
+from .resharding_test_utils import fake_process_group, plan_and_execute
 
 
-def _manager() -> CheckpointManager:
+def _manager(
+    resharder_type: type[Resharder] = DefaultResharder,
+) -> CheckpointManager:
     config = CheckpointManager.Config.with_sync_save()
     config.items = {
-        "model": ItemSpec(resharder=DefaultResharder()),
+        "model": ItemSpec(resharder=resharder_type()),
     }
     config.default = None
     config.storage_config = LocalFileSystemStorageConfig(use_direct_io=False)
     return config.build()
 
 
-def test_manager_loads_single_file_hf_safetensors_in_place(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "resharder_type", [DefaultResharder, CheckpointableTensorResharder]
+)
+def test_manager_loads_single_file_hf_safetensors_in_place(
+    tmp_path: Path, resharder_type: type[Resharder]
+) -> None:
     expected = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     save_file({"weight": expected}, tmp_path / "model.safetensors")
     target_tensor = torch.zeros((3, 4), dtype=torch.float32)
     target = {"weight": target_tensor}
 
-    manager = _manager()
+    manager = _manager(resharder_type)
     try:
         loaded = manager.load(
             tmp_path,
@@ -225,11 +235,17 @@ def test_distributed_metadata_loader_recognizes_hf_safetensors(
 
     assert metadata is not None
     assert set(metadata.metadata) == {"model"}
-    assert set(metadata.metadata["model"].nested_path_to_metadata) == {("weight",)}
+    item = metadata.metadata["model"]
+    assert set(item.nested_path_to_metadata) == {("weight",)}
+    (group,) = item.nested_path_to_metadata[("weight",)]
+    assert group.sharding_metadata == UnannotatedTensorShardingMetadata(
+        (6,), "torch.float32"
+    )
+    assert group.ranks == (0,)
     assert all(
         layout is not None
         and isinstance(layout.serialization_format, SafetensorsSerialization)
-        for layout in metadata.metadata["model"].rank_to_layout_info.values()
+        for layout in item.rank_to_layout_info.values()
     )
 
 
@@ -363,8 +379,11 @@ def test_manager_reshards_indexed_hf_after_a_prior_load_or_save(
     torch.testing.assert_close(target["second"], second)
 
 
+@pytest.mark.parametrize(
+    "resharder_type", [DefaultResharder, CheckpointableTensorResharder]
+)
 def test_manager_loads_indexed_hf_safetensors_with_dotted_keys(
-    tmp_path: Path,
+    tmp_path: Path, resharder_type: type[Resharder]
 ) -> None:
     first = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     second = torch.arange(4, dtype=torch.float32)
@@ -391,7 +410,7 @@ def test_manager_loads_indexed_hf_safetensors_with_dotted_keys(
         "layers.1.weight": torch.zeros_like(second),
     }
 
-    manager = _manager()
+    manager = _manager(resharder_type)
     try:
         manager.load(
             tmp_path,
@@ -1025,43 +1044,41 @@ def test_direct_read_of_a_misplaced_file_does_not_load_metadata(
         manager.close()
 
 
-@pytest.fixture
-def cpu_device_mesh(tmp_path: Path) -> Iterator[DeviceMesh]:
-    dist.init_process_group(
-        backend="gloo",
-        init_method=(tmp_path / "process_group").as_uri(),
-        rank=0,
-        world_size=1,
-    )
-    try:
-        yield init_device_mesh("cpu", (1,))
-    finally:
-        dist.destroy_process_group()
-
-
-def test_hf_export_reshards_into_a_dtensor_with_matching_sharding(
-    tmp_path: Path,
-    cpu_device_mesh: DeviceMesh,
+@pytest.mark.parametrize(
+    "resharder_type", [DefaultResharder, CheckpointableTensorResharder]
+)
+def test_hf_export_reshards_into_a_dtensor(
+    tmp_path: Path, resharder_type: type[Resharder]
 ) -> None:
-    """The export's bare tensors cannot be copied into a DTensor directly.
-
-    The synthesized sharding (replicated on a one-rank CPU mesh, same dtype)
-    matches the target exactly, so only the safetensors rule keeps this load
-    on the resharder.
-    """
-    expected = torch.arange(4, dtype=torch.float32)
+    """Both resharders can fill the second shard from a whole safetensors tensor."""
+    expected = torch.arange(5, dtype=torch.float32)
     save_file({"weight": expected}, tmp_path / "model.safetensors")
-    target = distribute_tensor(torch.zeros(4), cpu_device_mesh, [Replicate()])
 
-    manager = _manager()
-    try:
-        manager.load(
-            tmp_path,
-            into={"model": {"weight": target}},
-            strict=True,
-            metadata_format=HuggingFaceSafetensorsDistributedMetadataFormat,
+    with fake_process_group(rank=1, world_size=2):
+        target = DTensor.from_local(
+            torch.zeros(2),
+            init_device_mesh("cpu", (2,)),
+            [Shard(0)],
+            run_check=False,
+            shape=expected.shape,
+            stride=expected.stride(),
         )
-    finally:
-        manager.close()
+        storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
+        source = HuggingFaceSafetensorsDistributedMetadataFormat.maybe_load(
+            tmp_path, storage
+        )
+        assert source is not None
+        resharder = resharder_type()
+        state = {"weight": target}
+        missing = plan_and_execute(
+            resharder,
+            source_path=tmp_path,
+            item_key="model",
+            target_metadata=resharder.extract_sharding_metadata("model", state),
+            source_metadata=source.metadata["model"],
+            target=state,
+            storage=storage,
+        )
 
-    torch.testing.assert_close(target.to_local(), expected)
+        assert missing == []
+        torch.testing.assert_close(target.to_local(), expected[3:])
