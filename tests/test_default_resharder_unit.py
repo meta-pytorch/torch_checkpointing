@@ -20,6 +20,7 @@ import torch
 import torch_checkpointing
 from safetensors.torch import save_file
 from torch.distributed.tensor._utils import _compute_local_shape_and_global_offset
+from torch_checkpointing import default_resharder
 from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
     SafetensorsSerialization,
@@ -54,7 +55,11 @@ from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from torch_checkpointing.tensor_chunk import TensorChunk
 from torch_checkpointing.types import NestedPath
 
-from .resharding_test_utils import dtensor_local_shard, plan_and_execute
+from .resharding_test_utils import (
+    CustomShardingMetadata,
+    dtensor_local_shard,
+    plan_and_execute,
+)
 
 
 def test_import_does_not_require_safetensors() -> None:
@@ -768,3 +773,77 @@ def test_load_plans_without_strided_shard_match_single_offset_plans(
         assert plans.get(("weight",), ()) == tuple(
             _single_offset_plans(rank, target_sharding, source_sharding)
         ), f"rank {rank}"
+
+
+def test_plan_reuses_equal_layouts_and_shares_their_load_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows, cols = _sharding((8, 4), (4,), (S(0),)), _sharding((8, 4), (4,), (S(1),))
+    short = _sharding((2, 4), (4,), (S(0),))  # rank 3 holds nothing
+
+    def groups(
+        sharding: DTensorShardingMetadata | CustomShardingMetadata,
+    ) -> list[GlobalObjectMetadata]:
+        return [GlobalObjectMetadata(sharding_metadata=sharding, ranks=(0, 1, 2, 3))]
+
+    shared, invalid = groups(rows), groups(CustomShardingMetadata("custom", ()))
+    sources = {
+        ("a",): shared,
+        ("b",): shared,
+        ("c",): groups(rows),  # equal to `shared`, built separately
+        ("d",): groups(cols),
+        ("e",): invalid,
+        ("f",): list(invalid),  # Equal custom metadata shares the rejection by value.
+        ("g",): groups(short),
+    }
+    targets = {path: cols for path in [*sources, ("missing",)]} | {("g",): short}
+    source = DistributedItemMetadata(sources, dict.fromkeys(range(4)))
+    monkeypatch.setattr(
+        "torch_checkpointing.default_resharder.dist.is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        "torch_checkpointing.default_resharder.dist.get_rank", lambda: 3
+    )
+    with patch.object(
+        default_resharder, "_plan_layout", wraps=default_resharder._plan_layout
+    ) as plan_layout:
+        plans, non_reshardable = DefaultResharder()._plan_from_metadata(targets, source)
+
+    assert plan_layout.call_count == 4  # rows, cols, invalid, short
+    expected_plans: dict[NestedPath, tuple[LoadPlan, ...]] = {}
+    expected_non_reshardable: list[NestedPath] = []
+    for path, target in targets.items():
+        path_plans, path_non_reshardable = DefaultResharder()._plan_from_metadata(
+            {path: target}, source
+        )
+        expected_plans |= path_plans
+        expected_non_reshardable += path_non_reshardable
+    assert plans == expected_plans
+    assert list(plans) == [("a",), ("b",), ("c",), ("d",)]
+    assert non_reshardable == expected_non_reshardable == [("e",), ("f",), ("missing",)]
+    assert len(plans[("a",)]) == 4
+    for path_plans in plans.values():
+        assert isinstance(path_plans, tuple)
+    # "a" (identity-shared groups), "b", and "c" (an equal but separately built
+    # groups list) all plan the same rows-to-cols layout, so they get the exact
+    # same LoadPlan instances in the same order, even though the dict-keyed
+    # dedup step rebuilds each path's own tuple container.
+    assert plans[("a",)] is not plans[("b",)]
+    assert tuple(map(id, plans[("a",)])) == tuple(map(id, plans[("b",)]))
+    assert tuple(map(id, plans[("a",)])) == tuple(map(id, plans[("c",)]))
+    # "d" plans a different source layout, so it shares nothing with "a".
+    assert not set(map(id, plans[("a",)])) & set(map(id, plans[("d",)]))
+
+
+def test_cached_plans_still_validate_fqn_collisions() -> None:
+    layout = _replicated((2,))
+    groups = [GlobalObjectMetadata(sharding_metadata=layout, ranks=(0,))]
+    source = DistributedItemMetadata({("a.b",): groups, ("a", "b"): groups}, {0: None})
+
+    with pytest.raises(ValueError, match="FQN collision detected"):
+        DefaultResharder().generate_load_plans(
+            "model",
+            {"a.b": torch.zeros(2), "a": {"b": torch.zeros(2)}},
+            {("a.b",): layout, ("a", "b"): layout},
+            source,
+        )

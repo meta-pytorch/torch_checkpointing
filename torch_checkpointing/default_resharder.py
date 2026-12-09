@@ -24,13 +24,16 @@ The core algorithm:
 4. For each intersection, create a LoadPlan mapping the source local slice to the
    target local slice.
 5. Deduplicate across replicated source ranks and optimize source rank selection.
+
+Paths whose target layout and source groups match reuse one another's plans:
+see `_plan_cache.py`.
 """
 
 import functools
 import logging
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -45,9 +48,11 @@ from torch.distributed.tensor.placement_types import (
 from typing_extensions import override
 
 from ._dtensor_utils import _compute_local_shape_and_chunks, _is_shard_like
+from ._plan_cache import _LayoutPlanCache
 from .checkpoint_layout import SafetensorsSerialization
 from .distributed_metadata import (
     DistributedItemMetadata,
+    GlobalObjectMetadata,
     ShardingMetadata,
 )
 from .dtensor_metadata import (
@@ -296,7 +301,9 @@ def _load_plans_between_chunks(
 
     Returns:
         LoadPlans with offsets into the source and target local tensors, in
-        source chunk order, then target chunk order.
+        source chunk order, then target chunk order. The plans name no path:
+        they are reused as-is for every path with this source rank's chunks
+        and this target layout.
     """
     load_plans: list[LoadPlan] = []
     for src_chunk in src_chunks:
@@ -317,6 +324,42 @@ def _load_plans_between_chunks(
                 )
             )
     return load_plans
+
+
+class _LayoutPlan(NamedTuple):
+    """The plans for one target layout against one list of source groups."""
+
+    plans: tuple[LoadPlan, ...]
+    # False if a source group's sharding is not DTensor sharding.
+    reshardable: bool
+    has_target_chunks: bool
+
+
+def _plan_layout(
+    target_sharding: DTensorShardingMetadata,
+    source_groups: Sequence[GlobalObjectMetadata],
+    current_rank: int,
+) -> _LayoutPlan:
+    """Intersect the target rank's chunks with each source rank's chunks.
+
+    Source ranks whose chunks equal those of a rank already planned, as
+    replicated ranks' do, are skipped.
+    """
+    target_chunks = _local_chunks(target_sharding, current_rank)
+    targets = [(chunk, chunk.global_slice) for chunk in target_chunks]
+    load_plans: list[LoadPlan] = []
+    seen_source_chunks: set[tuple[TensorChunk, ...]] = set()
+    for group in source_groups:
+        src_sharding = group.sharding_metadata
+        if not isinstance(src_sharding, DTensorShardingMetadata):
+            return _LayoutPlan((), False, bool(target_chunks))
+        for src_rank in group.ranks:
+            src_chunks = _local_chunks(src_sharding, src_rank)
+            if src_chunks in seen_source_chunks:
+                continue
+            seen_source_chunks.add(src_chunks)
+            load_plans.extend(_load_plans_between_chunks(src_rank, src_chunks, targets))
+    return _LayoutPlan(tuple(load_plans), True, bool(target_chunks))
 
 
 class DefaultResharder(Resharder):
@@ -437,6 +480,10 @@ class DefaultResharder(Resharder):
         4. For each intersection, create a LoadPlan in local coordinates.
         5. Deduplicate across replicated source ranks.
 
+        Paths with the same target layout and equal source groups share one
+        ``_LayoutPlan`` for the call: its ``LoadPlan``\\ s name no path, so the
+        very same tuple is reused for every such path, computed once.
+
         Args:
             target_metadata: Target sharding metadata for this rank.
             source_metadata: Source distributed metadata with rank groups.
@@ -447,8 +494,10 @@ class DefaultResharder(Resharder):
         """
         current_rank = dist.get_rank() if dist.is_initialized() else 0
 
-        result: dict[NestedPath, list[LoadPlan]] = {}
+        result: dict[NestedPath, tuple[LoadPlan, ...]] = {}
         non_reshardable_paths: list[NestedPath] = []
+
+        layout_plans = _LayoutPlanCache[_LayoutPlan]()
 
         for nested_path, target_sharding in target_metadata.items():
             # Both source and target must be DTensorShardingMetadata
@@ -462,44 +511,27 @@ class DefaultResharder(Resharder):
                 non_reshardable_paths.append(nested_path)
                 continue
 
-            target_chunks = _local_chunks(target_sharding, current_rank)
-            targets = [(chunk, chunk.global_slice) for chunk in target_chunks]
-
-            param_load_plans: list[LoadPlan] = []
-            path_is_reshardable = True
-
-            # Track the chunks of source ranks already planned, to deduplicate
-            # replicated ranks
-            seen_source_chunks: set[tuple[TensorChunk, ...]] = set()
-
-            for group in source_groups:
-                src_sharding = group.sharding_metadata
-                if not isinstance(src_sharding, DTensorShardingMetadata):
-                    non_reshardable_paths.append(nested_path)
-                    path_is_reshardable = False
-                    param_load_plans = []
-                    break
-
-                for src_rank in group.ranks:
-                    src_chunks = _local_chunks(src_sharding, src_rank)
-                    if src_chunks in seen_source_chunks:
-                        continue
-                    seen_source_chunks.add(src_chunks)
-
-                    param_load_plans.extend(
-                        _load_plans_between_chunks(src_rank, src_chunks, targets)
-                    )
-
-            if path_is_reshardable:
-                if param_load_plans:
-                    result[nested_path] = param_load_plans
-                elif target_chunks:
-                    logger.warning(
-                        f"No source DTensor shard intersects target shard for path: {nested_path}"
-                    )
-                    non_reshardable_paths.append(nested_path)
+            layout_plan = layout_plans.get_or_plan(
+                target_sharding,
+                source_groups,
+                functools.partial(
+                    _plan_layout, target_sharding, source_groups, current_rank
+                ),
+            )
+            if not layout_plan.reshardable:
+                non_reshardable_paths.append(nested_path)
+            elif layout_plan.plans:
+                result[nested_path] = layout_plan.plans
+            elif layout_plan.has_target_chunks:
+                logger.warning(
+                    f"No source DTensor shard intersects target shard for path: {nested_path}"
+                )
+                non_reshardable_paths.append(nested_path)
 
         # Check for collisions before deduplicating candidates by FQN and slice.
+        # This keeps the plans it does not drop, rather than copying them, so a
+        # path whose dedup is a no-op keeps the exact LoadPlan instances (if
+        # not the exact tuple) another path with the same layout shares.
         if result:
             fqn_keyed_result, fqn_to_path = convert_nested_path_dict_to_fqn(result)
             optimized_str_result, _selected_ranks = deduplicate_source_chunks(
