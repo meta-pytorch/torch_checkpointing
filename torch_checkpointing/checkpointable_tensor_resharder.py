@@ -19,6 +19,7 @@ This resharder is experimental. For loads of ``DTensor`` state,
 """
 
 import logging
+from functools import partial
 from typing import Any
 
 import torch
@@ -26,10 +27,15 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 from typing_extensions import override
 
+from ._plan_cache import _LayoutPlanCache
 from .checkpoint_layout import SafetensorsSerialization
 from .checkpointable import CheckpointableTensor
 from .checkpointable_tensor_metadata import CheckpointableTensorShardingMetadata
-from .distributed_metadata import DistributedItemMetadata, ShardingMetadata
+from .distributed_metadata import (
+    DistributedItemMetadata,
+    GlobalObjectMetadata,
+    ShardingMetadata,
+)
 from .resharding import LoadPlan, Resharder, ReshardingInfo
 from .tensor_chunk import TensorSlice
 from .types import CheckpointPath, NestedPath
@@ -127,7 +133,8 @@ def _plan_shard(
     Saved shards that overlap partly can split the remainder into more plans
     than needed: more, smaller reads of the same bytes. Finding the fewest plans
     in general is a set cover problem, not worth solving unless such layouts
-    turn out to matter.
+    turn out to matter. The plans name no path: they are reused as-is for
+    every path with this target shard and this list of source shards.
     """
     plans: list[LoadPlan] = []
     uncovered = [target_slice]
@@ -283,10 +290,11 @@ class CheckpointableTensorResharder(Resharder):
         targets = self.resolve_targets(item_key, target)
         load_plans: dict[NestedPath, tuple[LoadPlan, ...]] = {}
         non_reshardable_paths: list[NestedPath] = []
+        planned = _LayoutPlanCache[tuple[LoadPlan, ...] | None]()
         for nested_path in dict.fromkeys([*targets, *target_metadata]):
             target_sharding = target_metadata.get(nested_path)
             plans = (
-                self._plan_path(nested_path, target_sharding, source_metadata)
+                self._plan_path(nested_path, target_sharding, source_metadata, planned)
                 if nested_path in targets
                 and isinstance(target_sharding, CheckpointableTensorShardingMetadata)
                 else None
@@ -294,7 +302,7 @@ class CheckpointableTensorResharder(Resharder):
             if plans is None:
                 non_reshardable_paths.append(nested_path)
             elif plans:
-                load_plans[nested_path] = tuple(plans)
+                load_plans[nested_path] = plans
         return ReshardingInfo(
             nested_path_to_load_plans=load_plans,
             non_reshardable_paths=non_reshardable_paths,
@@ -306,13 +314,32 @@ class CheckpointableTensorResharder(Resharder):
         nested_path: NestedPath,
         target_sharding: CheckpointableTensorShardingMetadata,
         source_metadata: DistributedItemMetadata,
-    ) -> list[LoadPlan] | None:
-        """Plans that fill the target at ``nested_path``, or None if none can."""
+        planned: _LayoutPlanCache[tuple[LoadPlan, ...] | None],
+    ) -> tuple[LoadPlan, ...] | None:
+        """Plans that fill the target at ``nested_path``, or None if none can.
+
+        The returned tuple, when not ``None``, is shared as-is with every
+        other path whose target layout and source groups match: it is never
+        copied or rebound, since a ``LoadPlan`` names no path.
+        """
         groups = source_metadata.nested_path_to_metadata.get(nested_path)
         if groups is None:
             logger.warning("Missing source metadata for path: %s", nested_path)
             return None
 
+        return planned.get_or_plan(
+            target_sharding,
+            groups,
+            partial(self._plan_groups, nested_path, target_sharding, groups),
+        )
+
+    def _plan_groups(
+        self,
+        nested_path: NestedPath,
+        target_sharding: CheckpointableTensorShardingMetadata,
+        groups: list[GlobalObjectMetadata],
+    ) -> tuple[LoadPlan, ...] | None:
+        """Plans that fill the target at ``nested_path`` from ``groups``, or None."""
         sources: list[_SourceShard] = []
         # Every rank of a group saved the same shards: read them from the lowest.
         for group in sorted(groups, key=lambda group: min(group.ranks)):
@@ -345,4 +372,4 @@ class CheckpointableTensorResharder(Resharder):
                 )
                 return None
             plans.extend(shard_plans)
-        return plans
+        return tuple(plans)

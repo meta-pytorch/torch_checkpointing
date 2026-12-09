@@ -277,6 +277,175 @@ def test_generate_load_plans_reports_tensors_without_annotations() -> None:
     assert info.non_reshardable_paths == [("bias",)]
 
 
+def _plan(
+    start: int, stop: int, rank: int, src_start: int, target_start: int = 0
+) -> LoadPlan:
+    return LoadPlan(
+        offsets=(start - target_start, 0),
+        sizes=(stop - start, 6),
+        src_rank=rank,
+        src_offsets=(src_start, 0),
+        src_sizes=(stop - start, 6),
+    )
+
+
+def test_generate_load_plans_reuses_equal_group_lists_and_shares_their_load_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = {0: _metadata(_rows((0, 4))), 1: _metadata(_rows((4, 8)))}
+    source = _source(
+        {(name,): dict(saved) for name in ["a", "b", "c", "d"]},
+        dict.fromkeys(range(2)),
+    )
+    groups = source.nested_path_to_metadata
+    assert groups[("d",)] == groups[("a",)]
+    assert groups[("d",)] is not groups[("a",)]
+    groups[("b",)] = groups[("c",)] = groups[("a",)]
+    whole = _rows((0, 8))
+    middle = _rows((2, 6))
+    target = {"a": whole, "b": whole.clone(), "c": middle, "d": whole.clone()}
+    target_metadata = {
+        (name,): _metadata(middle if name == "c" else whole) for name in target
+    }
+    resharder = CheckpointableTensorResharder()
+    planned_paths: list[NestedPath] = []
+    plan_groups = resharder._plan_groups
+    monkeypatch.setattr(
+        resharder,
+        "_plan_groups",
+        lambda path, *args: planned_paths.append(path) or plan_groups(path, *args),
+    )
+
+    info = resharder.generate_load_plans("model", target, target_metadata, source)
+
+    assert planned_paths == [("a",), ("c",)]
+    assert info.non_reshardable_paths == []
+    plans = info.nested_path_to_load_plans
+    assert plans == {
+        (name,): (_plan(0, 4, 0, 0), _plan(4, 8, 1, 0)) for name in ["a", "b", "d"]
+    } | {("c",): (_plan(2, 4, 0, 2, target_start=2), _plan(4, 6, 1, 0, target_start=2))}
+    assert list(plans) == [(name,) for name in target]
+    for path_plans in plans.values():
+        assert isinstance(path_plans, tuple)
+    # "a", "b" (an identity-shared groups list) and "d" (a separately built but
+    # equal groups list) all plan the same layout, so the cache hands every one
+    # of them the exact same LoadPlan tuple instead of recomputing or
+    # rebinding it per path.
+    assert plans[("a",)] is plans[("b",)] is plans[("d",)]
+    # "c" targets a different layout, so it gets its own tuple.
+    assert plans[("c",)] is not plans[("a",)]
+    assert len({id(plan) for path_plans in plans.values() for plan in path_plans}) == 4
+    assert all(
+        info.nested_path_to_target_tensors[(name,)] is value
+        for name, value in target.items()
+    )
+
+
+@pytest.mark.parametrize("reassign_ranks", [False, True], ids=["order", "ranks"])
+def test_generate_load_plans_keeps_different_source_groupings_separate(
+    reassign_ranks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    low, high = _metadata(_rows((0, 4))), _metadata(_rows((4, 8)))
+    second = {1: low, 0: high} if reassign_ranks else {1: high, 0: low}
+    source = _source(
+        {("first",): {0: low, 1: high}, ("second",): second},
+        dict.fromkeys(range(2)),
+    )
+    weight = _rows((0, 8))
+    target_layout = _metadata(weight)
+    resharder = CheckpointableTensorResharder()
+    planned_paths: list[NestedPath] = []
+    plan_groups = resharder._plan_groups
+    monkeypatch.setattr(
+        resharder,
+        "_plan_groups",
+        lambda path, *args: planned_paths.append(path) or plan_groups(path, *args),
+    )
+
+    info = resharder.generate_load_plans(
+        "model",
+        {"first": weight, "second": weight.clone()},
+        {("first",): target_layout, ("second",): target_layout},
+        source,
+    )
+
+    assert planned_paths == [("first",), ("second",)]
+    assert info.non_reshardable_paths == []
+    assert info.nested_path_to_load_plans == {
+        ("first",): (_plan(0, 4, 0, 0), _plan(4, 8, 1, 0)),
+        ("second",): (
+            (_plan(4, 8, 0, 0), _plan(0, 4, 1, 0))
+            if reassign_ranks
+            else (_plan(0, 4, 0, 0), _plan(4, 8, 1, 0))
+        ),
+    }
+    # Different (non-equal) source groupings never share a layout cache entry.
+    assert (
+        info.nested_path_to_load_plans[("first",)]
+        is not info.nested_path_to_load_plans[("second",)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("saved", "warning"),
+    [
+        pytest.param(
+            {0: _metadata(_rows((0, 4))), 1: _metadata(_rows((5, 8)))},
+            "Saved shards of path {path} do not cover",
+            id="incomplete-coverage",
+        ),
+        pytest.param(
+            {0: _REPLICATED_DTENSOR},
+            "Source metadata DTensorShardingMetadata for path {path} cannot fill",
+            id="unsupported-source",
+        ),
+    ],
+)
+def test_generate_load_plans_reports_each_path_of_a_shared_group_list(
+    saved: dict[int, ShardingMetadata],
+    warning: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = _source({("first",): saved}, dict.fromkeys(range(2)))
+    groups = source.nested_path_to_metadata
+    groups[("second",)] = groups[("first",)]
+    weight = _rows((0, 8))
+
+    with caplog.at_level(logging.WARNING):
+        info = CheckpointableTensorResharder().generate_load_plans(
+            "model",
+            {"first": weight, "second": weight.clone()},
+            {("first",): _metadata(weight), ("second",): _metadata(weight)},
+            source,
+        )
+
+    assert info.nested_path_to_load_plans == {}
+    assert info.non_reshardable_paths == [("first",), ("second",)]
+    for path in info.non_reshardable_paths:
+        assert warning.format(path=path) in caplog.text
+
+
+def test_generate_load_plans_does_not_report_empty_targets_as_missing() -> None:
+    whole = _rows((0, 8))
+    empty = _rows((0, 0))
+    empty_layout = _metadata(empty)
+    source = _source(
+        {("first",): {0: _metadata(whole)}, ("second",): {0: _metadata(whole)}},
+        {0: None},
+    )
+
+    info = CheckpointableTensorResharder().generate_load_plans(
+        "model",
+        {"first": empty, "second": empty.clone()},
+        {("first",): empty_layout, ("second",): empty_layout},
+        source,
+    )
+
+    assert info.nested_path_to_load_plans == {}
+    assert info.nested_path_to_target_tensors == {}
+    assert info.non_reshardable_paths == []
+
+
 @pytest.mark.parametrize(
     ("saved_by_rank_0", "saved_by_rank_1", "layout", "expected"),
     [
