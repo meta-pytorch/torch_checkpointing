@@ -40,16 +40,13 @@ from torch_checkpointing.distributed_metadata import (
     DistributedMetadata,
     ShardingMetadata,
 )
-from torch_checkpointing.dtensor_metadata import (
-    DeviceMeshSpec,
-    DTensorShardingMetadata,
-    ReplicateSpec,
-)
+from torch_checkpointing.dtensor_metadata import DTensorShardingMetadata
 from torch_checkpointing.metadata_manager import DefaultMetadataManager
 from torch_checkpointing.types import RankInfo
 
 from .resharding_test_utils import (
     CustomObject,
+    CustomObjectResharder,
     CustomShardingMetadata,
     CustomTensorObject,
     make_checkpoint_info_from_dict,
@@ -75,86 +72,6 @@ def test_compact_interns_equal_contributions_across_items() -> None:
     assert restored["model"][("weight",)] is restored["optimizer"][("moment",)]
     assert restored["optimizer"][("other",)] != restored["optimizer"][("moment",)]
     assert local["optimizer"][("moment",)] is equal
-
-
-@pytest.mark.parametrize("use_equivalent_ranks", [False, True])
-def test_merge_reuses_rank_tuples(use_equivalent_ranks: bool) -> None:
-    ranks = (2, 0, 1)
-
-    def metadata(name: str, owners: tuple[int, ...]) -> ShardingMetadata:
-        if use_equivalent_ranks:
-            return DTensorShardingMetadata(
-                global_shape=(len(name),),
-                dtype="torch.float32",
-                stride=(1,),
-                mesh_spec=DeviceMeshSpec("cpu", (len(owners),), owners),
-                placements=(ReplicateSpec(),),
-            )
-        return CustomObject(name).__pt_sharding_metadata__()
-
-    all_ranks_metadata = {
-        rank: {
-            "model": {
-                ("weight",): metadata("weight", ranks),
-                ("bias",): metadata("bias", (0, 2, 1)),
-            },
-            "optimizer": {("moment",): metadata("moment", ranks)},
-        }
-        for rank in ranks
-    }
-    all_ranks_metadata[2]["model"][("partial",)] = metadata("partial", (2,))
-    manager = DefaultMetadataManager(RankInfo(0, 3, 0, 3))
-    try:
-        merged = manager._merge_object_metadata_from_ranks(all_ranks_metadata)
-        weight = merged["model"][("weight",)][0]
-        bias = merged["model"][("bias",)][0]
-        moment = merged["optimizer"][("moment",)][0]
-        partial = merged["model"][("partial",)][0]
-
-        assert weight.ranks == ((0, 1, 2) if use_equivalent_ranks else ranks)
-        assert weight.ranks is bias.ranks is moment.ranks
-        assert partial.ranks == (2,)
-        serialized = [group.to_dict() for group in (weight, bias, moment, partial)]
-        restored = pickle.loads(pickle.dumps(serialized))
-        assert restored == serialized
-        assert restored[0]["ranks"] is restored[1]["ranks"] is restored[2]["ranks"]
-    finally:
-        manager.close()
-
-
-def test_merge_groups_ranks_that_disagree_on_a_path() -> None:
-    def metadata(name: str) -> ShardingMetadata:
-        return CustomObject(name).__pt_sharding_metadata__()
-
-    # Ranks 0 and 2 share one object across paths, as an unpickled payload
-    # does when a factory interns its metadata; ranks 1 and 3 send distinct
-    # but equal objects.
-    shared = {rank: metadata("a") for rank in (0, 2)}
-    all_ranks_metadata = {
-        rank: {
-            "optimizer": {
-                ("step",): shared[rank] if rank in shared else metadata("b"),
-                ("other_step",): shared[rank] if rank in shared else metadata("b"),
-            }
-        }
-        for rank in range(4)
-    }
-    all_ranks_metadata[3]["optimizer"][("rank3_only",)] = metadata("c")
-    manager = DefaultMetadataManager(RankInfo(0, 4, 0, 4))
-    try:
-        merged = manager._merge_object_metadata_from_ranks(all_ranks_metadata)
-    finally:
-        manager.close()
-
-    def grouped(path: tuple[str, ...]) -> dict[tuple[int, ...], ShardingMetadata]:
-        return {
-            group.ranks: group.sharding_metadata for group in merged["optimizer"][path]
-        }
-
-    expected = {(0, 2): metadata("a"), (1, 3): metadata("b")}
-    assert grouped(("step",)) == expected
-    assert grouped(("other_step",)) == expected
-    assert grouped(("rank3_only",)) == {(3,): metadata("c")}
 
 
 class TestMetadataManager(DTensorTestBase):
@@ -912,6 +829,55 @@ class TestMetadataManagerGloo(DTensorTestBase):
         # Unchanged on every rank: the agreement round keeps the cache.
         manager.compute_distributed_metadata(checkpoint_info)
         self.assertIs(manager.get_computed_metadata(), metadata)
+
+    @with_comms
+    def test_compute_keeps_first_seen_path_order(self) -> None:
+        rank = dist.get_rank()
+        names = ["b", "a"] if rank == 0 else ["c", "a", "b"]
+        manager = DefaultMetadataManager(RankInfo(rank, 2, rank, 2))
+        model = {name: CustomObject(f"{name}{rank}") for name in names}
+        manager.compute_distributed_metadata(
+            CheckpointInfo(
+                {
+                    "model": make_checkpoint_item(
+                        model, resharder=CustomObjectResharder()
+                    )
+                }
+            )
+        )
+
+        paths = (
+            manager.get_computed_metadata()
+            .distributed_metadata.metadata["model"]
+            .nested_path_to_metadata
+        )
+        self.assertEqual(list(paths), [("b",), ("a",), ("c",)])
+        self.assertEqual(
+            [(group.ranks, group.sharding_metadata) for group in paths[("a",)]],
+            [
+                ((0,), CustomObject("a0").__pt_sharding_metadata__()),
+                ((1,), CustomObject("a1").__pt_sharding_metadata__()),
+            ],
+        )
+
+    @with_comms
+    def test_preparation_error_raises_on_every_rank(self) -> None:
+        rank = dist.get_rank()
+        manager = DefaultMetadataManager(RankInfo(rank, 2, rank, 2))
+        checkpoint_info = make_checkpoint_info_from_dict({"custom": CustomObject("a")})
+        manager.compute_distributed_metadata(checkpoint_info)
+        failure = RuntimeError("cannot compact") if rank == 1 else None
+
+        with mock.patch.object(
+            manager, "_compact", side_effect=failure, wraps=manager._compact
+        ):
+            with pytest.raises(
+                ValueError, match="Rank 1 cannot prepare.*cannot compact"
+            ):
+                manager.compute_distributed_metadata(
+                    make_checkpoint_info_from_dict({"custom": CustomObject("b")})
+                )
+        self.assertFalse(manager.has_computed_metadata())
 
 
 def _single_rank_manager() -> DefaultMetadataManager:

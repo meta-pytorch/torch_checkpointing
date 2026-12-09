@@ -21,6 +21,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from torch.distributed.distributed_c10d import _get_object_coll_device
 
+from ._metadata_exchange import exchange_metadata
 from .checkpoint_base import CheckpointInfo
 from .checkpoint_layout import LayoutInfo
 from .distributed_metadata import (
@@ -520,50 +521,22 @@ class DefaultMetadataManager(MetadataManager):
         process_group: ProcessGroup | None = None,
     ) -> dict[str, dict[NestedPath, list[GlobalObjectMetadata]]]:
         """
-        Perform single-level metadata aggregation using specified process group.
+        Merge every rank's compacted metadata over ``process_group``.
 
         Returns:
-            metadata: dict mapping item_key to dict of NestedPath to list of GlobalObjectMetadata
-                      with ranks field set for deduplication.
+            For each item and path, the groups of ranks with equal metadata.
+            Groups of compacted metadata hold its ``equivalent_ranks``.
         """
         event_logger = EventLogger()
 
-        # Count original paths
-        original_path_count = sum(
-            len(nested_paths) for nested_paths in item_to_metadata.values()
-        )
-
-        # Compact metadata - only representative ranks send entries with equivalent_ranks
-        compacted_metadata = self._compact(item_to_metadata)
-
-        compacted_path_count = sum(
-            len(nested_paths) for nested_paths in compacted_metadata.values()
-        )
-
-        logger.info(
-            f"Metadata aggregation: original_paths={original_path_count}, "
-            f"compacted_paths={compacted_path_count}",
-            extra=event_logger(
-                EventType.LOG_METRIC,
-                metric_name="train.checkpoint_metadata.compact.latency_ms",
+        merged_metadata = exchange_metadata(
+            item_to_metadata,
+            self._compact,
+            dist.get_rank(process_group),
+            functools.partial(
+                self._all_gather_pickled_data, process_group=process_group
             ),
         )
-
-        # Gather metadata from all ranks (now with compacted payload)
-        all_ranks_metadata = self._all_gather_pickled_data(
-            compacted_metadata, process_group
-        )
-
-        logger.info(
-            f"Metadata aggregation: gathered_ranks={len(all_ranks_metadata)}",
-            extra=event_logger(
-                EventType.LOG_METRIC,
-                metric_name="train.checkpoint_metadata.all_gather.latency_ms",
-            ),
-        )
-
-        # Merge and deduplicate to create global view
-        merged_metadata = self._merge_object_metadata_from_ranks(all_ranks_metadata)
 
         merged_path_count = sum(
             len(nested_paths) for nested_paths in merged_metadata.values()
@@ -572,97 +545,11 @@ class DefaultMetadataManager(MetadataManager):
             f"Metadata aggregation: merged_items={len(merged_metadata)}, merged_paths={merged_path_count}",
             extra=event_logger(
                 EventType.LOG_METRIC,
-                metric_name="train.checkpoint_metadata.merge.latency_ms",
+                metric_name="train.checkpoint_metadata.exchange.latency_ms",
             ),
         )
 
         return merged_metadata
-
-    def _merge_object_metadata_from_ranks(
-        self,
-        all_ranks_metadata: dict[int, dict[str, dict[NestedPath, ShardingMetadata]]],
-    ) -> dict[str, dict[NestedPath, list[GlobalObjectMetadata]]]:
-        """
-        Merge per-path metadata from all ranks, grouping ranks by equal metadata.
-
-        Walks the ranks in order, and each rank's entries once, grouping the
-        ranks of each path by their metadata, which ``ShardingMetadata``
-        requires to hash and compare by value.
-
-        Args:
-            all_ranks_metadata: Dict mapping rank_id to dict[item_key, dict[NestedPath, ShardingMetadata]]
-
-        Returns:
-            Dict mapping item_key to dict of NestedPath to list of GlobalObjectMetadata,
-            with items and paths in the order they are first seen. Each group's
-            ranks are in the order of ``all_ranks_metadata``, ascending as
-            gathered. In the common case (FSDP/DP), each path has a single entry
-            with all ranks.
-        """
-        event_logger = EventLogger()
-
-        # item_key -> nested_path -> metadata -> ranks that sent it
-        groups: dict[str, dict[NestedPath, dict[ShardingMetadata, list[int]]]] = {}
-        for rank, rank_metadata in all_ranks_metadata.items():
-            for item_key, item_metadata in rank_metadata.items():
-                item_groups = groups.get(item_key)
-                if item_groups is None:
-                    item_groups = groups[item_key] = {}
-                for nested_path, sharding_meta in item_metadata.items():
-                    path_groups = item_groups.get(nested_path)
-                    if path_groups is None:
-                        item_groups[nested_path] = {sharding_meta: [rank]}
-                        continue
-                    ranks = path_groups.get(sharding_meta)
-                    if ranks is None:
-                        path_groups[sharding_meta] = [rank]
-                    else:
-                        ranks.append(rank)
-
-        # Share equal rank tuples so pickle memoizes them across tensors instead
-        # of serializing the same rank list for every tensor.
-        @functools.cache
-        def canonical_ranks(x: tuple[int, ...]) -> tuple[int, ...]:
-            return x
-
-        def group_ranks(
-            sharding_meta: ShardingMetadata, ranks_list: list[int]
-        ) -> tuple[int, ...]:
-            # If equivalent_ranks is set (e.g. DTensor), compaction means only
-            # the representative rank sent metadata, so ranks_list is
-            # incomplete: use equivalent_ranks for the full set. If None, every
-            # rank sent its own metadata, so ranks_list is already complete.
-            equiv_ranks = sharding_meta.equivalent_ranks
-            return canonical_ranks(
-                tuple(sorted(equiv_ranks))
-                if equiv_ranks is not None
-                else tuple(ranks_list)
-            )
-
-        result: dict[str, dict[NestedPath, list[GlobalObjectMetadata]]] = {
-            item_key: {
-                nested_path: [
-                    GlobalObjectMetadata(
-                        sharding_metadata=sharding_meta,
-                        ranks=group_ranks(sharding_meta, ranks_list),
-                    )
-                    for sharding_meta, ranks_list in path_groups.items()
-                ]
-                for nested_path, path_groups in item_groups.items()
-            }
-            for item_key, item_groups in groups.items()
-        }
-
-        total_paths = sum(len(nested_paths) for nested_paths in result.values())
-        logger.info(
-            f"Metadata aggregation: merged_items={len(result)}, merged_paths={total_paths}",
-            extra=event_logger(
-                EventType.LOG_METRIC,
-                metric_name="train.checkpoint_metadata.merge.group.latency_ms",
-            ),
-        )
-
-        return result
 
     def _aggregate_layout_info_across_ranks(
         self,
