@@ -390,7 +390,7 @@ def test_generate_load_plans_keeps_different_source_groupings_separate(
     [
         pytest.param(
             {0: _metadata(_rows((0, 4))), 1: _metadata(_rows((5, 8)))},
-            "Saved shards of path {path} do not cover",
+            "Saved chunks of path {path} do not cover",
             id="incomplete-coverage",
         ),
         pytest.param(

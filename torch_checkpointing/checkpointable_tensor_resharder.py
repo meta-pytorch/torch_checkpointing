@@ -41,7 +41,7 @@ from .distributed_metadata import (
 )
 from .resharding import LoadPlan, Resharder, ReshardingInfo
 from .resharding_utils import check_unannotated_tensor_sources
-from .tensor_chunk import TensorSlice
+from .tensor_chunk import TensorChunk, TensorSlice
 from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
 
@@ -49,9 +49,8 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 __all__ = ["CheckpointableTensorResharder"]
 
-# A saved shard: the rank to read it from, its slice of the global tensor, and
-# where that slice starts in the rank's saved local tensor.
-_SourceShard = tuple[int, TensorSlice, tuple[int, ...]]
+# A chunk of a source tensor, and the rank to read it from.
+_SourceChunkOnRank = tuple[int, TensorChunk]
 _TargetMetadata = (
     CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata
 )
@@ -63,21 +62,29 @@ _PlannableMetadata = (
 )
 
 
-def _shards(
+def _chunks(
     metadata: CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata,
-) -> list[tuple[TensorSlice, tuple[int, ...]]]:
-    """Each non-empty shard's slice of the global tensor and its local offset."""
+) -> list[TensorChunk]:
+    """The non-empty chunks that ``metadata`` lists."""
+    shape = tuple(metadata.global_shape)
     if isinstance(metadata, UnannotatedTensorShardingMetadata):
-        shape = metadata.global_shape
         if not all(shape):
             return []
-        return [(tuple(slice(0, size) for size in shape), (0,) * len(shape))]
+        zeros = (0,) * len(shape)
+        return [
+            TensorChunk(
+                global_shape=shape,
+                global_offset=zeros,
+                local_offset=zeros,
+                local_size=shape,
+            )
+        ]
     return [
-        (
-            tuple(
-                slice(start, start + size) for start, size in zip(global_offset, sizes)
-            ),
-            local_offset,
+        TensorChunk(
+            global_shape=shape,
+            global_offset=global_offset,
+            local_offset=local_offset,
+            local_size=sizes,
         )
         for global_offset, local_offset, sizes in zip(
             metadata.global_offsets, metadata.local_offsets, metadata.local_sizes
@@ -122,59 +129,54 @@ def _subtract(tensor_slice: TensorSlice, cut: TensorSlice) -> list[TensorSlice]:
     return pieces
 
 
-def _to_local(
-    starts: tuple[int, ...], global_slice: TensorSlice, local_offset: tuple[int, ...]
-) -> tuple[int, ...]:
-    """Where global indices ``starts`` are in the local tensor of a shard.
-
-    The shard holds ``global_slice`` of the global tensor, from ``local_offset`` on.
-    """
+def _to_local(starts: tuple[int, ...], tensor_chunk: TensorChunk) -> tuple[int, ...]:
+    """Where global indices ``starts`` are in the local tensor of ``tensor_chunk``."""
     return tuple(
-        start - dim_range.start + offset
-        for start, dim_range, offset in zip(starts, global_slice, local_offset)
+        start - global_offset + local_offset
+        for start, global_offset, local_offset in zip(
+            starts, tensor_chunk.global_offset, tensor_chunk.local_offset
+        )
     )
 
 
-def _plan_shard(
-    target_slice: TensorSlice,
-    target_offset: tuple[int, ...],
-    sources: list[_SourceShard],
+def _plan_chunk(
+    target: TensorChunk, source_chunks: list[_SourceChunkOnRank]
 ) -> list[LoadPlan] | None:
-    """Plans that fill one target shard, or None if part of it is in no source.
+    """Plans that fill ``target``, or None if part of it is in no saved chunk.
 
-    Each part is read from the first source shard in ``sources`` that holds it:
+    Each part is read from the first chunk in ``source_chunks`` that holds it:
     greedily, each overlap is planned and cut out of what remains. Every element
     is read once, but the plans need not be the fewest. When along each
-    dimension any two saved shards are equal or disjoint, as for a ``DTensor``'s
-    shards, the part of each saved shard inside the target falls within one
-    remaining slice, so each saved shard the target needs gets exactly one plan.
-    Saved shards that overlap partly can split the remainder into more plans
+    dimension any two saved chunks are equal or disjoint, as for a ``DTensor``'s
+    chunks, the part of each saved chunk inside the target falls within one
+    remaining slice, so each saved chunk the target needs gets exactly one plan.
+    Saved chunks that overlap partly can split the remainder into more plans
     than needed: more, smaller reads of the same bytes. Finding the fewest plans
     in general is a set cover problem, not worth solving unless such layouts
     turn out to matter. The plans name no path: they are reused as-is for
-    every path with this target shard and this list of source shards.
+    every path with this target chunk and this list of source chunks.
     """
     plans: list[LoadPlan] = []
-    uncovered = [target_slice]
-    for rank, source_slice, source_offset in sources:
+    uncovered = [target.global_slice]
+    for rank, source in source_chunks:
         remaining: list[TensorSlice] = []
-        for uncovered_slice in uncovered:
-            overlap = _intersect(uncovered_slice, source_slice)
+        for uncovered_global_slice in uncovered:
+            overlap = _intersect(uncovered_global_slice, source.global_slice)
             if overlap is None:
-                remaining.append(uncovered_slice)
+                remaining.append(uncovered_global_slice)
                 continue
             starts = tuple(s.start for s in overlap)
             sizes = tuple(s.stop - s.start for s in overlap)
             plans.append(
                 LoadPlan(
-                    offsets=_to_local(starts, target_slice, target_offset),
+                    offsets=_to_local(starts, target),
                     sizes=sizes,
                     src_rank=rank,
-                    src_offsets=_to_local(starts, source_slice, source_offset),
+                    src_offsets=_to_local(starts, source),
                     src_sizes=sizes,
                 )
             )
-            remaining.extend(_subtract(uncovered_slice, source_slice))
+            remaining.extend(_subtract(uncovered_global_slice, source.global_slice))
         uncovered = remaining
         if not uncovered:
             return plans
@@ -383,7 +385,7 @@ class CheckpointableTensorResharder(Resharder):
         groups: list[GlobalObjectMetadata],
     ) -> tuple[LoadPlan, ...] | None:
         """Plans that fill the target at ``nested_path`` from ``groups``, or None."""
-        sources: list[_SourceShard] = []
+        source_chunks: list[_SourceChunkOnRank] = []
         # Every rank of a group saved the same shards: read them from the lowest.
         for group in sorted(groups, key=lambda group: min(group.ranks)):
             saved = group.sharding_metadata
@@ -400,19 +402,19 @@ class CheckpointableTensorResharder(Resharder):
                 )
                 return None
             rank = min(group.ranks)
-            sources.extend(
-                (rank, global_slice, offset) for global_slice, offset in _shards(saved)
+            source_chunks.extend(
+                (rank, source_chunk) for source_chunk in _chunks(saved)
             )
 
         plans: list[LoadPlan] = []
-        for global_slice, offset in _shards(target_sharding):
-            shard_plans = _plan_shard(global_slice, offset, sources)
-            if shard_plans is None:
+        for target in _chunks(target_sharding):
+            chunk_plans = _plan_chunk(target, source_chunks)
+            if chunk_plans is None:
                 logger.warning(
-                    "Saved shards of path %s do not cover its target slice %s",
+                    "Saved chunks of path %s do not cover its target slice %s",
                     nested_path,
-                    global_slice,
+                    target.global_slice,
                 )
                 return None
-            plans.extend(shard_plans)
+            plans.extend(chunk_plans)
         return tuple(plans)
