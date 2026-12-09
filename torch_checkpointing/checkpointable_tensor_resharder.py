@@ -259,12 +259,22 @@ class CheckpointableTensorResharder(Resharder):
         ):
             return True
         rank = dist.get_rank() if dist.is_initialized() else 0
-        return any(
-            nested_path in source_metadata.nested_path_to_metadata
-            and source_metadata.get_metadata_for_path_and_rank(nested_path, rank)
-            != target_sharding
-            for nested_path, target_sharding in target_metadata.items()
-        )
+        # What this rank saved, by the identity of a group list, which loaded
+        # metadata shares between paths. The lists stay in ``source_metadata``
+        # throughout, so their ids are not reused.
+        saved_by_rank: dict[int, ShardingMetadata | None] = {}
+        for nested_path, target_sharding in target_metadata.items():
+            groups = source_metadata.nested_path_to_metadata.get(nested_path)
+            if groups is None:
+                continue
+            key = id(groups)
+            if key not in saved_by_rank:
+                saved_by_rank[key] = source_metadata.get_metadata_for_path_and_rank(
+                    nested_path, rank
+                )
+            if saved_by_rank[key] != target_sharding:
+                return True
+        return False
 
     @override
     def generate_load_plans(

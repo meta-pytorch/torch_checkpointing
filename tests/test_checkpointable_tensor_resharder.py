@@ -483,6 +483,45 @@ def test_should_reshard_compares_what_this_rank_saved(
     assert resharder.should_reshard(None, target) is False
 
 
+@pytest.mark.parametrize(
+    ("c_rows", "expected", "looked_up"),
+    [
+        pytest.param((0, 4), False, ["a", "d"], id="all-saved-by-this-rank"),
+        pytest.param((4, 8), True, ["a"], id="a-later-path-of-a-shared-list-differs"),
+    ],
+)
+def test_should_reshard_looks_up_each_shared_group_list_once(
+    c_rows: tuple[int, int],
+    expected: bool,
+    looked_up: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = {0: _metadata(_rows((0, 4))), 1: _metadata(_rows((4, 8)))}
+    source = _source(
+        {(name,): dict(saved) for name in ["a", "b", "c", "d"]}, {0: None, 1: None}
+    )
+    # Paths a, b and c share a group list; d has an equal list of its own.
+    groups = source.nested_path_to_metadata
+    groups[("b",)] = groups[("c",)] = groups[("a",)]
+    target = {
+        ("a",): _metadata(_rows((0, 4))),
+        ("b",): _metadata(_rows((0, 4))),
+        ("c",): _metadata(_rows(c_rows)),
+        ("d",): _metadata(_rows((0, 4))),
+        ("missing",): _metadata(_rows((4, 8))),
+    }
+    paths: list[str] = []
+    lookup = DistributedItemMetadata.get_metadata_for_path_and_rank
+    monkeypatch.setattr(
+        DistributedItemMetadata,
+        "get_metadata_for_path_and_rank",
+        lambda self, path, rank: paths.append(path[0]) or lookup(self, path, rank),
+    )
+
+    assert CheckpointableTensorResharder().should_reshard(source, target) is expected
+    assert paths == looked_up
+
+
 @pytest.mark.parametrize("serialization", ["torch", "safetensors"])
 def test_load_fills_an_annotated_target_from_annotated_sources(
     tmp_path: Path, serialization: str
