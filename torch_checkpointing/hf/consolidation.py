@@ -49,6 +49,7 @@ from ..default_resharder import compute_local_shard_info
 from ..distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from ..dtensor_metadata import DTensorShardingMetadata
 from ..logging_utils import EventLogger, EventType
@@ -83,6 +84,9 @@ _READER_MEMORY_BUDGET_BYTES = int(
 )
 _HF_CONSOLIDATION_METRIC_PREFIX = "train.checkpoint_write.execute.hf_consolidation"
 _Item = TypeVar("_Item", str, int)
+_ConsolidatableShardingMetadata = (
+    DTensorShardingMetadata | UnannotatedTensorShardingMetadata
+)
 
 
 def _log_phase(event_logger: EventLogger, phase: str, **metadata: Any) -> None:
@@ -175,7 +179,10 @@ def _fqn_to_num_bytes_from_metadata(
             )
         _validate_sharding_metadata_groups(nested_path, groups)
         sharding_metadata = groups[0].sharding_metadata
-        assert isinstance(sharding_metadata, DTensorShardingMetadata)
+        assert isinstance(
+            sharding_metadata,
+            (DTensorShardingMetadata, UnannotatedTensorShardingMetadata),
+        )
         torch_dtype = _torch_dtype_from_checkpoint_metadata(sharding_metadata.dtype)
         result[fqn] = math.prod(
             sharding_metadata.global_shape
@@ -215,7 +222,9 @@ def consolidate_hf_safetensors_checkpoint(
     files. Rank-local safetensors headers supply byte layouts for those tensors.
     Contiguous destination slices are read directly into their final positions.
     Tensor shapes and dtypes are cross-checked between the two formats. Metadata tensors must exist in the declared safetensors files, and
-    header FQNs absent from metadata are rejected. By default, consolidated
+    header FQNs absent from metadata are rejected. Tensors may be described by
+    DTensor metadata or by unannotated tensor metadata, which places the whole
+    tensor on each rank of a single metadata group. By default, consolidated
     files are written alongside the input checkpoint and prefixed with
     ``item_key``. Output files assigned to the same
     rank are processed sequentially while their tensors are read concurrently.
@@ -600,7 +609,10 @@ def _resolve_distributed_tensor_chunks(
     # together from ranks that disagree about how it was sharded.
     group = min(groups, key=lambda group: tuple(sorted(group.ranks)))
     sharding_metadata = group.sharding_metadata
-    assert isinstance(sharding_metadata, DTensorShardingMetadata)
+    assert isinstance(
+        sharding_metadata,
+        (DTensorShardingMetadata, UnannotatedTensorShardingMetadata),
+    )
     for source_rank in sorted(group.ranks):
         source = _resolve_distributed_tensor_chunk(
             fqn=fqn,
@@ -629,6 +641,12 @@ def _validate_sharding_metadata_groups(
     fqn = get_fqn_from_nested_path(nested_path)
     if not groups:
         raise ValueError(f"Missing sharding metadata for path {nested_path!r}")
+    if any(
+        isinstance(group.sharding_metadata, UnannotatedTensorShardingMetadata)
+        for group in groups
+    ):
+        _validate_unannotated_metadata_groups(nested_path, groups)
+        return
     first_group = groups[0]
     if not first_group.ranks:
         raise ValueError(f"Missing source ranks for FQN {fqn!r}")
@@ -657,10 +675,55 @@ def _validate_sharding_metadata_groups(
             )
 
 
+def _validate_unannotated_metadata_groups(
+    nested_path: NestedPath,
+    groups: list[GlobalObjectMetadata],
+) -> None:
+    """An unannotated tensor is whole on every rank of exactly one group.
+
+    Ranks outside that group do not hold it. A second group means ranks
+    disagree about the tensor, or that some ranks describe it with another kind
+    of sharding metadata; neither can be consolidated into one tensor.
+    """
+    fqn = get_fqn_from_nested_path(nested_path)
+    if any(
+        not isinstance(group.sharding_metadata, UnannotatedTensorShardingMetadata)
+        for group in groups
+    ):
+        raise ValueError(
+            "HF safetensors consolidation cannot mix unannotated tensor "
+            f"metadata with other sharding metadata for path {nested_path!r}: "
+            f"{sorted({group.sharding_metadata.__class__.__name__ for group in groups})}"
+        )
+    if len(groups) != 1:
+        raise ValueError(
+            "HF safetensors consolidation requires exactly one metadata group "
+            f"for unannotated tensor {fqn!r}, but found {len(groups)} "
+            "conflicting groups"
+        )
+    if not groups[0].ranks:
+        raise ValueError(f"Missing source ranks for FQN {fqn!r}")
+
+
+def _local_shard_info(
+    sharding_metadata: _ConsolidatableShardingMetadata,
+    source_rank: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Shape of ``source_rank``'s local tensor and its offset in the global tensor."""
+    if isinstance(sharding_metadata, UnannotatedTensorShardingMetadata):
+        global_shape = tuple(sharding_metadata.global_shape)
+        return global_shape, (0,) * len(global_shape)
+    local_shape, global_offset = compute_local_shard_info(
+        sharding_metadata,
+        source_rank,
+    )
+    return tuple(local_shape), tuple(global_offset)
+
+
 def _resolve_distributed_tensor_chunk(
     fqn: str,
     source_rank: int,
-    sharding_metadata: DTensorShardingMetadata,
+    sharding_metadata: _ConsolidatableShardingMetadata,
     rank_to_layout_info: Mapping[int, LayoutInfo | None],
     file_metadata_by_rank: Mapping[int, SafetensorsFileMetadata],
 ) -> _SerializedTensor | None:
@@ -679,12 +742,11 @@ def _resolve_distributed_tensor_chunk(
             f"is missing checkpoint metadata FQN {fqn!r}"
         ) from e
 
-    local_shape, global_offset = compute_local_shard_info(
+    expected_local_shape, global_offset = _local_shard_info(
         sharding_metadata,
         source_rank,
     )
     torch_dtype = _torch_dtype_from_checkpoint_metadata(sharding_metadata.dtype)
-    expected_local_shape = tuple(local_shape)
     _validate_written_tensor(
         fqn=fqn,
         source_rank=source_rank,
@@ -697,7 +759,7 @@ def _resolve_distributed_tensor_chunk(
         written,
         TensorChunk(
             global_shape=tuple(sharding_metadata.global_shape),
-            global_offset=tuple(global_offset),
+            global_offset=global_offset,
             local_offset=(0,) * len(expected_local_shape),
             local_size=expected_local_shape,
         ),

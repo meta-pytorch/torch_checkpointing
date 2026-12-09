@@ -33,6 +33,7 @@ from torch_checkpointing.distributed_metadata import (
     DistributedMetadata,
     GlobalObjectMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
     DeviceMeshSpec,
@@ -136,18 +137,15 @@ def _dtensor(
     )
 
 
-def test_extract_sharding_metadata_records_annotated_tensors_and_dtensors(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_extract_sharding_metadata_records_every_tensor() -> None:
     annotated = _rows((2, 4), (6, 8), local_rows=5)
     with fake_process_group(rank=1, world_size=4):
         dtensor = _dtensor(_GLOBAL, (4,), [Shard(0)])
         item = {"annotated": annotated, "dtensor": dtensor, "plain": torch.ones(2)}
 
-        with caplog.at_level(logging.WARNING):
-            metadata = CheckpointableTensorResharder().extract_sharding_metadata(
-                "model", {**item, "step": 3}
-            )
+        metadata = CheckpointableTensorResharder().extract_sharding_metadata(
+            "model", {**item, "step": 3}
+        )
 
         assert metadata == {
             ("annotated",): CheckpointableTensorShardingMetadata(
@@ -164,9 +162,10 @@ def test_extract_sharding_metadata_records_annotated_tensors_and_dtensors(
                 local_sizes=((2, 6),),
                 dtype="torch.float32",
             ),
+            ("plain",): UnannotatedTensorShardingMetadata(
+                global_shape=(2,), dtype="torch.float32"
+            ),
         }
-    assert "Found 1 tensors in checkpoint item 'model'" in caplog.text
-    assert "[('plain',)]" in caplog.text
 
 
 def test_generate_load_plans_reads_each_block_once_from_the_lowest_rank() -> None:
@@ -667,3 +666,140 @@ def test_reader_reshards_annotated_tensors_and_reports_the_others(
     torch.testing.assert_close(weight, _GLOBAL)
     torch.testing.assert_close(target["bias"], torch.zeros(6))
     assert missing == [str(CheckpointPath("model", ("bias",)))]
+
+
+def _whole(shape: tuple[int, ...] = (8, 6)) -> UnannotatedTensorShardingMetadata:
+    return UnannotatedTensorShardingMetadata(global_shape=shape, dtype="torch.float32")
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [
+        pytest.param({0: _whole(), 1: _whole()}, False, id="this-rank-saved-it"),
+        pytest.param({1: _whole()}, True, id="only-another-rank-saved-it"),
+        pytest.param(
+            {0: _metadata(_rows((0, 4))), 1: _metadata(_rows((4, 8)))},
+            True,
+            id="saved-annotated",
+        ),
+        pytest.param(
+            {
+                0: DTensorShardingMetadata(
+                    global_shape=(8, 6),
+                    dtype="torch.float32",
+                    stride=(6, 1),
+                    mesh_spec=DeviceMeshSpec(
+                        device_type="cpu", mesh_shape=(1,), mesh_data=(0,)
+                    ),
+                    placements=(ReplicateSpec(),),
+                )
+            },
+            False,
+            id="saved-as-dtensor-metadata-it-cannot-interpret",
+        ),
+    ],
+)
+def test_should_reshard_a_plain_target_unless_this_rank_saved_it_whole(
+    saved: dict[int, ShardingMetadata], expected: bool
+) -> None:
+    source = _source({("weight",): saved}, dict.fromkeys(range(2)))
+
+    assert (
+        CheckpointableTensorResharder().should_reshard(source, {("weight",): _whole()})
+        is expected
+    )
+
+
+def _save_ranks(
+    tmp_path: Path, rank_values: dict[int, dict[str, torch.Tensor]]
+) -> dict[int, LayoutInfo | None]:
+    layouts: dict[int, LayoutInfo | None] = {}
+    for rank, value in rank_values.items():
+        torch.save(value, tmp_path / f"model_{rank}.pt")
+        layouts[rank] = LayoutInfo(f"model_{rank}.pt", TorchSerialization())
+    return layouts
+
+
+def test_plain_tensor_is_read_only_from_the_ranks_that_saved_it(
+    tmp_path: Path,
+) -> None:
+    layouts = _save_ranks(
+        tmp_path, {0: {}, 1: {}, 2: {"weight": _GLOBAL}, 3: {"weight": _GLOBAL}}
+    )
+    source = _source({("weight",): {2: _whole(), 3: _whole()}}, layouts)
+    resharder = CheckpointableTensorResharder()
+    target = {"weight": torch.zeros(8, 6)}
+    target_metadata = resharder.extract_sharding_metadata("model", target)
+
+    assert resharder.should_reshard(source, target_metadata) is True
+    info = resharder.generate_load_plans("model", target, target_metadata, source)
+    assert {plan.src_rank for plan in info.nested_path_to_load_plans[("weight",)]} == {
+        2
+    }
+    missing = plan_and_execute(
+        resharder,
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata=target_metadata,
+        source_metadata=source,
+        target=target,
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(target["weight"], _GLOBAL)
+
+
+def test_plain_target_is_filled_from_saved_annotated_shards(tmp_path: Path) -> None:
+    saved = {0: _rows((0, 2), (4, 6), local_rows=5), 1: _rows((2, 4), (6, 8))}
+    layouts = _save_ranks(
+        tmp_path, {rank: {"weight": local} for rank, local in saved.items()}
+    )
+    source = _source(
+        {("weight",): {rank: _metadata(local) for rank, local in saved.items()}},
+        layouts,
+    )
+    resharder = CheckpointableTensorResharder()
+    target = {"weight": torch.zeros(8, 6)}
+    target_metadata = resharder.extract_sharding_metadata("model", target)
+
+    assert resharder.should_reshard(source, target_metadata) is True
+    missing = plan_and_execute(
+        resharder,
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata=target_metadata,
+        source_metadata=source,
+        target=target,
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(target["weight"], _GLOBAL)
+
+
+def test_annotated_target_is_filled_from_a_saved_plain_tensor(tmp_path: Path) -> None:
+    layouts = _save_ranks(tmp_path, {0: {}, 1: {"weight": _GLOBAL}})
+    source = _source({("weight",): {1: _whole()}}, layouts)
+    weight = _annotate(
+        torch.zeros(4, 6),
+        global_offsets=((2, 0),),
+        local_offsets=((0, 0),),
+        local_sizes=((4, 6),),
+    )
+    resharder = CheckpointableTensorResharder()
+    target_metadata = resharder.extract_sharding_metadata("model", {"weight": weight})
+
+    assert resharder.should_reshard(source, target_metadata) is True
+    missing = plan_and_execute(
+        resharder,
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata=target_metadata,
+        source_metadata=source,
+        target={"weight": weight},
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(weight, _GLOBAL[2:6])

@@ -7,12 +7,14 @@
 """
 Resharding for tensors described by ``CheckpointableTensor`` annotations.
 
-``CheckpointableTensorResharder`` records every tensor it can reshard as
+``CheckpointableTensorResharder`` records every sharded tensor as
 ``CheckpointableTensorShardingMetadata``: the shards of a local tensor, each a
 block of the logical global tensor. A tensor implementing
 ``CheckpointableTensor`` describes its shards itself; a ``DTensor``'s shards are
-derived from its placements. Loading needs nothing else: each target shard is
-filled from the saved shards that overlap it.
+derived from its placements. Any other tensor is recorded as
+``UnannotatedTensorShardingMetadata``: one shard covering the whole tensor.
+Loading needs nothing else: each target shard is filled from the saved shards
+that overlap it.
 
 This resharder is experimental. For loads of ``DTensor`` state,
 ``DefaultResharder`` is still recommended.
@@ -35,8 +37,10 @@ from .distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from .resharding import LoadPlan, Resharder, ReshardingInfo
+from .resharding_utils import check_unannotated_tensor_sources
 from .tensor_chunk import TensorSlice
 from .types import CheckpointPath, NestedPath
 from .walk_utils import walk_checkpoint_structure
@@ -48,12 +52,26 @@ __all__ = ["CheckpointableTensorResharder"]
 # A saved shard: the rank to read it from, its slice of the global tensor, and
 # where that slice starts in the rank's saved local tensor.
 _SourceShard = tuple[int, TensorSlice, tuple[int, ...]]
+_TargetMetadata = (
+    CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata
+)
+
+# Metadata this resharder can plan from and into.
+_PlannableMetadata = (
+    CheckpointableTensorShardingMetadata,
+    UnannotatedTensorShardingMetadata,
+)
 
 
 def _shards(
-    metadata: CheckpointableTensorShardingMetadata,
+    metadata: CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata,
 ) -> list[tuple[TensorSlice, tuple[int, ...]]]:
     """Each non-empty shard's slice of the global tensor and its local offset."""
+    if isinstance(metadata, UnannotatedTensorShardingMetadata):
+        shape = metadata.global_shape
+        if not all(shape):
+            return []
+        return [(tuple(slice(0, size) for size in shape), (0,) * len(shape))]
     return [
         (
             tuple(
@@ -169,17 +187,19 @@ class CheckpointableTensorResharder(Resharder):
     Experimental: for state made of ``DTensor``\\ s, ``DefaultResharder`` is
     still preferred.
 
-    It reshards two kinds of tensors:
+    It reshards three kinds of tensors:
 
     - Tensors implementing ``CheckpointableTensor``, whose annotations describe
       their shards.
     - ``DTensor``\\ s, whose annotations it derives from their placements.
+    - Any other tensor, which the rank saving it holds whole. Only the ranks
+      that saved such a tensor are read for it.
 
-    Any other tensor gets no metadata. Unlike ``DefaultResharder``, it does not
-    assume such a tensor is replicated: a load that reshards the tensor's item
-    reports it in ``ReshardingInfo.non_reshardable_paths`` instead of loading
-    it. When nothing in an item needs resharding, the reader loads the whole
-    item directly, these tensors included.
+    It cannot interpret ``DTensorShardingMetadata`` that ``DefaultResharder``
+    saved: a load that reshards a path saved that way reports it in
+    ``ReshardingInfo.non_reshardable_paths``. Such a path does not by itself
+    make a plain tensor target reshard, so when nothing else in the item needs
+    resharding, the reader loads the whole item directly.
 
     Each part of a target shard is read from the lowest source rank that saved
     it, so replicated and overlapping saved shards are each read once. A path is
@@ -193,18 +213,18 @@ class CheckpointableTensorResharder(Resharder):
         item_key: str,
         item_value: Any,
     ) -> dict[NestedPath, ShardingMetadata]:
-        """Record each ``DTensor`` and ``CheckpointableTensor`` leaf of the item.
+        """Record each tensor leaf of the item.
 
         Args:
             item_key: The checkpoint item key (e.g., "model", "optimizer").
             item_value: The item's value (e.g., state_dict).
 
         Returns:
-            ``CheckpointableTensorShardingMetadata`` for each such tensor, keyed
-            by its NestedPath.
+            ``CheckpointableTensorShardingMetadata`` for each ``DTensor`` and
+            ``CheckpointableTensor``, and ``UnannotatedTensorShardingMetadata``
+            for each other tensor, keyed by its NestedPath.
         """
         result: dict[NestedPath, ShardingMetadata] = {}
-        unannotated_paths: list[NestedPath] = []
 
         def _collect(path: CheckpointPath, obj: Any, _: Any) -> None:
             if isinstance(obj, DTensor):
@@ -217,7 +237,9 @@ class CheckpointableTensorResharder(Resharder):
                         CheckpointableTensorShardingMetadata.from_tensor(obj)
                     )
                 else:
-                    unannotated_paths.append(path.nested_path)
+                    result[path.nested_path] = (
+                        UnannotatedTensorShardingMetadata.from_tensor(obj)
+                    )
 
         walk_checkpoint_structure(
             item_key=item_key,
@@ -225,15 +247,6 @@ class CheckpointableTensorResharder(Resharder):
             target=None,
             leaf_fn=_collect,
         )
-        if unannotated_paths:
-            logger.warning(
-                "Found %s tensors in checkpoint item %r that are neither DTensors "
-                "nor CheckpointableTensors; they cannot be resharded. "
-                "sample_paths=%s",
-                len(unannotated_paths),
-                item_key,
-                unannotated_paths[:10],
-            )
         return result
 
     @override
@@ -246,10 +259,17 @@ class CheckpointableTensorResharder(Resharder):
 
         The metadata describes one rank's local tensor, so a target matches only
         what this rank saved: another rank that saved equal metadata wrote a
-        different file. Safetensors sources are always resharded.
+        different file. A plain tensor target saved only as
+        ``DTensorShardingMetadata`` is not compared, as this resharder cannot
+        interpret that metadata. Safetensors sources are always resharded.
+
+        Raises:
+            ValueError: If the ranks that saved a requested plain tensor
+                disagree about it.
         """
         if source_metadata is None or target_metadata is None:
             return False
+        check_unannotated_tensor_sources(target_metadata, source_metadata)
         # Safetensors stores bare tensors, dropping a DTensor's wrapper, so a
         # direct read cannot place the local tensor; planned loads can.
         if any(
@@ -259,15 +279,23 @@ class CheckpointableTensorResharder(Resharder):
         ):
             return True
         rank = dist.get_rank() if dist.is_initialized() else 0
-        # What this rank saved, by the identity of a group list, which loaded
-        # metadata shares between paths. The lists stay in ``source_metadata``
-        # throughout, so their ids are not reused.
+        # The source keeps group lists alive for this decision. Reuse the
+        # rank lookup and skip lists of metadata we cannot interpret for plain targets.
         saved_by_rank: dict[int, ShardingMetadata | None] = {}
+        comparable_to_plain: dict[int, bool] = {}
         for nested_path, target_sharding in target_metadata.items():
             groups = source_metadata.nested_path_to_metadata.get(nested_path)
             if groups is None:
                 continue
             key = id(groups)
+            if isinstance(target_sharding, UnannotatedTensorShardingMetadata):
+                if key not in comparable_to_plain:
+                    comparable_to_plain[key] = any(
+                        isinstance(group.sharding_metadata, _PlannableMetadata)
+                        for group in groups
+                    )
+                if not comparable_to_plain[key]:
+                    continue
             if key not in saved_by_rank:
                 saved_by_rank[key] = source_metadata.get_metadata_for_path_and_rank(
                     nested_path, rank
@@ -294,9 +322,14 @@ class CheckpointableTensorResharder(Resharder):
 
         Returns:
             ReshardingInfo binding each planned path to its target tensor. Tensor
-            leaves without ``CheckpointableTensorShardingMetadata``, and paths
-            the source cannot fill, are non-reshardable.
+            leaves without metadata this resharder records, and paths the
+            source cannot fill, are non-reshardable.
+
+        Raises:
+            ValueError: If the ranks that saved a requested plain tensor
+                disagree about it.
         """
+        check_unannotated_tensor_sources(target_metadata, source_metadata)
         targets = self.resolve_targets(item_key, target)
         load_plans: dict[NestedPath, tuple[LoadPlan, ...]] = {}
         non_reshardable_paths: list[NestedPath] = []
@@ -306,7 +339,7 @@ class CheckpointableTensorResharder(Resharder):
             plans = (
                 self._plan_path(nested_path, target_sharding, source_metadata, planned)
                 if nested_path in targets
-                and isinstance(target_sharding, CheckpointableTensorShardingMetadata)
+                and isinstance(target_sharding, _PlannableMetadata)
                 else None
             )
             if plans is None:
@@ -322,7 +355,7 @@ class CheckpointableTensorResharder(Resharder):
     def _plan_path(
         self,
         nested_path: NestedPath,
-        target_sharding: CheckpointableTensorShardingMetadata,
+        target_sharding: _TargetMetadata,
         source_metadata: DistributedItemMetadata,
         planned: _LayoutPlanCache[tuple[LoadPlan, ...] | None],
     ) -> tuple[LoadPlan, ...] | None:
@@ -346,7 +379,7 @@ class CheckpointableTensorResharder(Resharder):
     def _plan_groups(
         self,
         nested_path: NestedPath,
-        target_sharding: CheckpointableTensorShardingMetadata,
+        target_sharding: _TargetMetadata,
         groups: list[GlobalObjectMetadata],
     ) -> tuple[LoadPlan, ...] | None:
         """Plans that fill the target at ``nested_path`` from ``groups``, or None."""
@@ -355,7 +388,7 @@ class CheckpointableTensorResharder(Resharder):
         for group in sorted(groups, key=lambda group: min(group.ranks)):
             saved = group.sharding_metadata
             if (
-                not isinstance(saved, CheckpointableTensorShardingMetadata)
+                not isinstance(saved, _PlannableMetadata)
                 or saved.global_shape != target_sharding.global_shape
             ):
                 logger.warning(

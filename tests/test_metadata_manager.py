@@ -36,6 +36,7 @@ from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
     TorchSerialization,
 )
+from torch_checkpointing.default_resharder import DefaultResharder
 from torch_checkpointing.distributed_metadata import (
     DistributedMetadata,
     ShardingMetadata,
@@ -859,6 +860,32 @@ class TestMetadataManagerGloo(DTensorTestBase):
                 ((1,), CustomObject("a1").__pt_sharding_metadata__()),
             ],
         )
+
+    @with_comms
+    def test_sharded_annotation_on_one_rank_fails_on_every_rank(self) -> None:
+        rank = dist.get_rank()
+        manager = DefaultMetadataManager(RankInfo(rank, 2, rank, 2))
+        weight = torch.zeros(2)
+        if rank == 1:
+            weight.__dict__.update(
+                global_shape=(4,),
+                global_offsets=((2,),),
+                local_offsets=((0,),),
+                local_sizes=((2,),),
+            )
+        checkpoint_info = CheckpointInfo(
+            {
+                "model": make_checkpoint_item(
+                    {"weight": weight}, resharder=DefaultResharder()
+                )
+            }
+        )
+
+        with pytest.raises(
+            ValueError, match=r"model::weight.*CheckpointableTensorResharder"
+        ):
+            manager.compute_distributed_metadata(checkpoint_info)
+        self.assertFalse(manager.has_computed_metadata())
 
     @with_comms
     def test_preparation_error_raises_on_every_rank(self) -> None:

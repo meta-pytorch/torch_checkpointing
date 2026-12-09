@@ -582,6 +582,9 @@ def _collect(path: CheckpointPath, obj: Any, _: Any) -> None:
         result[path.nested_path] = DTensorShardingMetadata.from_dtensor(obj)
 ```
 
+Every other tensor gets an `UnannotatedTensorShardingMetadata` (see "Plain
+tensors" below).
+
 `DTensorShardingMetadata` records `global_shape`, `dtype`, `stride`, a
 `mesh_spec` (a `DeviceMeshSpec` with device type, mesh shape, the flattened
 global rank IDs, and optional dim names), and a tuple of `placements`
@@ -625,9 +628,45 @@ def generate_load_plans(
 The returned `ReshardingInfo` binds each planned path to the local tensor its
 plans write into (`nested_path_to_target_tensors`; a `DTensor`'s local shard), and lists the
 `NestedPath`s that could not be resharded (for example a target path whose source
-metadata is missing, or a non-DTensor target). The reader then hands the plans of
-every resharded item to its load executor, which reads the source files and
-copies the planned chunks (§7).
+metadata is missing, or source metadata it cannot interpret). The reader then
+hands the plans of every resharded item to its load executor, which reads the
+source files and copies the planned chunks (§7).
+
+#### Plain tensors
+
+A tensor that is neither a `DTensor` nor a `CheckpointableTensor` is recorded,
+by both built-in resharders, as `UnannotatedTensorShardingMetadata`: its
+`global_shape` and `dtype`. The rank that records it holds the whole tensor, and
+only the ranks that record it hold it, so its `equivalent_ranks` is `None` and
+each holder sends its own metadata: a tensor that only some ranks save is
+recorded on those ranks only. `DefaultResharder` also accepts a
+`CheckpointableTensor` if one zero-offset chunk covers the entire local and
+global tensor. It raises for other annotations rather than dropping the path;
+use `CheckpointableTensorResharder` for those tensors. Unannotated records do
+not encode a device; to relocate a direct torch-file read, supply `map_location`.
+
+On load, for each plain tensor or plain-tensor path being loaded:
+
+- If the ranks that saved the path disagree about its shape, dtype, or kind (some
+  saved a plain tensor, others a sharded one), the load raises a `ValueError`
+  naming the path and the ranks, before any file is read.
+- If this rank saved the same whole tensor, the item can be read directly.
+- Otherwise the path is planned, and read only from a rank that saved it. A
+  plain target can be filled from saved `DTensor` (or annotated) shards, and a
+  `DTensor` (or annotated) target from a saved plain tensor; such changes of
+  kind are always planned, never read directly.
+
+Checkpoints written before this metadata existed recorded each plain tensor as a
+`DTensorShardingMetadata` replicated over a 1-D mesh of every rank.
+`DefaultResharder` treats such a record as a plain tensor when the shape, dtype
+and world size match, so those checkpoints still load directly on the same
+topology, non-tensor values included. Such records name every rank as a holder,
+even ranks that did not save the tensor; they are read as recorded. The legacy
+format does not distinguish these records from a real `DTensor` replicated on
+an unnamed world mesh. Loading that `DTensor` into a plain target is therefore
+ambiguous if the record matches the direct-read rule above. Rank-sensitive
+resharding assumes the reader's configured rank agrees with the running rank
+(rank zero for a non-distributed process).
 
 ### 5d. The built-in `CheckpointableTensorResharder`
 
@@ -637,7 +676,7 @@ copies the planned chunks (§7).
 `CheckpointableTensorResharder` (`torch_checkpointing/checkpointable_tensor_resharder.py`)
 records every tensor it reshards as `CheckpointableTensorShardingMetadata`: the
 global shape, and for each shard of the rank's local tensor, its global offset,
-its local offset and its size. It accepts two kinds of tensors:
+its local offset and its size. It accepts these kinds of tensors:
 
 - Tensors implementing the `CheckpointableTensor` protocol
   (`torch_checkpointing/checkpointable.py`), whose `global_shape`,
@@ -647,10 +686,12 @@ its local offset and its size. It accepts two kinds of tensors:
   placement that leaves a rank holding blocks that are not adjacent globally
   yields one shard per block.
 
-Any other tensor gets no metadata. Where `DefaultResharder` treats a plain
-tensor as replicated, this resharder reports it as non-reshardable when its item
-reshards, so the load lists it as missing; when nothing in the item needs
-resharding, the reader loads the item directly, plain tensors included.
+Any other tensor is recorded as `UnannotatedTensorShardingMetadata` and loaded
+as a whole tensor from the ranks that saved it, as described under "Plain
+tensors" in §5c. This resharder cannot interpret the `DTensorShardingMetadata`
+that `DefaultResharder` saves: a resharded path saved that way is reported as
+non-reshardable, so the load lists it as missing, and such a path alone does
+not make a plain target reshard.
 
 On load, each target shard is filled from the saved shards that overlap it, and
 each part is read from the lowest source rank that saved it, so replicated or

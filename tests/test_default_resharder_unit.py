@@ -30,13 +30,14 @@ from torch_checkpointing.default_load_plan_executor import _slice_tensor
 from torch_checkpointing.default_resharder import (
     _local_chunks,
     _to_dtensor_placements,
-    _world_mesh_spec,
     compute_local_shard_info,
     DefaultResharder,
 )
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
+    ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
     DeviceMeshSpec,
@@ -85,7 +86,7 @@ def test_import_does_not_require_safetensors() -> None:
     )
 
 
-def test_extract_sharding_metadata_treats_plain_tensors_as_replicated(
+def test_extract_sharding_metadata_records_plain_tensors_as_unannotated(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     checkpoint_item = {
@@ -94,74 +95,91 @@ def test_extract_sharding_metadata_treats_plain_tensors_as_replicated(
         "epoch": 4,
     }
 
-    with (
-        patch(
-            "torch_checkpointing.default_resharder.dist.is_initialized",
-            return_value=True,
-        ),
-        patch(
-            "torch_checkpointing.default_resharder.dist.get_world_size",
-            return_value=4,
-        ),
-        caplog.at_level(logging.WARNING),
-    ):
+    with caplog.at_level(logging.WARNING):
         metadata = DefaultResharder().extract_sharding_metadata(
             "model",
             checkpoint_item,
         )
 
-    assert set(metadata) == {("weight",), ("scalar",)}
-    weight_metadata = metadata[("weight",)]
-    assert isinstance(weight_metadata, DTensorShardingMetadata)
-    assert weight_metadata.global_shape == (2, 3)
-    assert weight_metadata.dtype == "torch.float32"
-    assert weight_metadata.stride == (3, 1)
-    assert weight_metadata.mesh_spec.device_type == "cpu"
-    assert weight_metadata.mesh_spec.mesh_shape == (4,)
-    assert weight_metadata.mesh_spec.mesh_data == (0, 1, 2, 3)
-    assert weight_metadata.placements == (ReplicateSpec(),)
-    assert weight_metadata.equivalent_ranks == (0, 1, 2, 3)
-
-    scalar_metadata = metadata[("scalar",)]
-    assert isinstance(scalar_metadata, DTensorShardingMetadata)
-    assert scalar_metadata.global_shape == ()
-    assert scalar_metadata.stride == ()
-    assert scalar_metadata.dtype == "torch.int64"
-    assert scalar_metadata.placements == (ReplicateSpec(),)
-
+    assert metadata == {
+        ("weight",): UnannotatedTensorShardingMetadata(
+            global_shape=(2, 3), dtype="torch.float32"
+        ),
+        ("scalar",): UnannotatedTensorShardingMetadata(
+            global_shape=(), dtype="torch.int64"
+        ),
+    }
+    assert all(m.equivalent_ranks is None for m in metadata.values())
     assert "Found 2 plain tensors" in caplog.text
-    assert "treating them as replicated tensors" in caplog.text
 
 
-def test_extract_sharding_metadata_builds_the_replicated_mesh_once() -> None:
-    _world_mesh_spec.cache_clear()
-    checkpoint_item = {f"tensor_{i}": torch.zeros(2) for i in range(3)}
+def test_default_treats_a_whole_checkpointable_tensor_as_unannotated() -> None:
+    """A CheckpointableTensor whose one shard is its whole tensor needs no resharding."""
+    whole = torch.zeros(2, 3)
+    # Match the structural CheckpointableTensor protocol without changing type.
+    whole.__dict__.update(
+        global_shape=(2, 3),
+        global_offsets=((0, 0),),
+        local_offsets=((0, 0),),
+        local_sizes=((2, 3),),
+    )
 
-    with (
-        patch(
-            "torch_checkpointing.default_resharder.dist.is_initialized",
-            return_value=True,
-        ),
-        patch(
-            "torch_checkpointing.default_resharder.dist.get_world_size",
-            return_value=4,
-        ),
-        patch(
-            "torch_checkpointing.default_resharder.get_device_mesh_spec",
-            wraps=get_device_mesh_spec,
-        ) as build_mesh_spec,
-    ):
-        metadata = DefaultResharder().extract_sharding_metadata(
-            "model", checkpoint_item
+    metadata = DefaultResharder().extract_sharding_metadata("model", {"weight": whole})
+
+    assert metadata == {
+        ("weight",): UnannotatedTensorShardingMetadata(
+            global_shape=(2, 3), dtype="torch.float32"
         )
+    }
 
-    assert build_mesh_spec.call_count == 1
-    mesh_specs = []
-    for tensor_metadata in metadata.values():
-        assert isinstance(tensor_metadata, DTensorShardingMetadata)
-        mesh_specs.append(tensor_metadata.mesh_spec)
-    assert all(spec is mesh_specs[0] for spec in mesh_specs)
-    assert mesh_specs[0].mesh_data == (0, 1, 2, 3)
+
+def test_default_treats_a_whole_scalar_checkpointable_tensor_as_unannotated() -> None:
+    """A scalar's one, empty-shape shard still counts as the whole tensor."""
+    scalar = torch.tensor(7, dtype=torch.int64)
+    scalar.__dict__.update(
+        global_shape=(), global_offsets=((),), local_offsets=((),), local_sizes=((),)
+    )
+
+    metadata = DefaultResharder().extract_sharding_metadata("model", {"step": scalar})
+
+    assert metadata == {
+        ("step",): UnannotatedTensorShardingMetadata(
+            global_shape=(), dtype="torch.int64"
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("global_shape", "global_offsets", "local_offsets", "local_sizes"),
+    [
+        pytest.param((4,), ((2,),), ((0,),), ((2,),), id="partial-shard"),
+        pytest.param((2,), ((1,),), ((0,),), ((2,),), id="nonzero-global-offset"),
+        pytest.param((2,), ((0,),), ((1,),), ((2,),), id="nonzero-local-offset"),
+        pytest.param((1,), ((0,),), ((0,),), ((1,),), id="local-padding"),
+        pytest.param(
+            (2,), ((0,), (1,)), ((0,), (1,)), ((1,), (1,)), id="multiple-shards"
+        ),
+    ],
+)
+def test_default_rejects_a_sharded_checkpointable_tensor(
+    global_shape: tuple[int, ...],
+    global_offsets: tuple[tuple[int, ...], ...],
+    local_offsets: tuple[tuple[int, ...], ...],
+    local_sizes: tuple[tuple[int, ...], ...],
+) -> None:
+    shard = torch.zeros(2)
+    # Match the structural CheckpointableTensor protocol without changing type.
+    shard.__dict__.update(
+        global_shape=global_shape,
+        global_offsets=global_offsets,
+        local_offsets=local_offsets,
+        local_sizes=local_sizes,
+    )
+
+    with pytest.raises(
+        ValueError, match=r"model::weight.*CheckpointableTensorResharder"
+    ):
+        DefaultResharder().extract_sharding_metadata("model", {"weight": shard})
 
 
 @pytest.fixture
@@ -847,3 +865,204 @@ def test_cached_plans_still_validate_fqn_collisions() -> None:
             {("a.b",): layout, ("a", "b"): layout},
             source,
         )
+
+
+def _as_rank(monkeypatch: pytest.MonkeyPatch, rank: int, world_size: int) -> None:
+    for name, value in [
+        ("is_initialized", True),
+        ("get_rank", rank),
+        ("get_world_size", world_size),
+    ]:
+        monkeypatch.setattr(
+            f"torch_checkpointing.default_resharder.dist.{name}",
+            lambda value=value: value,
+        )
+
+
+def _unannotated(
+    shape: tuple[int, ...] = (4,), dtype: str = "torch.float32"
+) -> UnannotatedTensorShardingMetadata:
+    return UnannotatedTensorShardingMetadata(global_shape=shape, dtype=dtype)
+
+
+def _saved(
+    groups: list[tuple[ShardingMetadata, tuple[int, ...]]],
+    layouts: dict[int, LayoutInfo | None] | None = None,
+) -> DistributedItemMetadata:
+    """Source metadata of ``("weight",)``: each metadata with the ranks that saved it."""
+    return DistributedItemMetadata(
+        nested_path_to_metadata={
+            ("weight",): [
+                GlobalObjectMetadata(sharding_metadata=metadata, ranks=ranks)
+                for metadata, ranks in groups
+            ]
+        },
+        rank_to_layout_info=layouts or {},
+    )
+
+
+@pytest.mark.parametrize(
+    ("groups", "expected"),
+    [
+        pytest.param([(_unannotated(), (0, 1))], False, id="this-rank-saved-it"),
+        pytest.param([(_unannotated(), (1,))], True, id="only-another-rank-saved-it"),
+        pytest.param(
+            [(_sharding((4,), (2,), (ReplicateSpec(),)), (0, 1))],
+            False,
+            id="old-checkpoint-replicated-over-the-world",
+        ),
+        pytest.param(
+            [(_sharding((5,), (2,), (ReplicateSpec(),)), (0, 1))],
+            True,
+            id="old-checkpoint-other-shape",
+        ),
+        pytest.param(
+            [(_sharding((4,), (4,), (ReplicateSpec(),)), (0, 1, 2, 3))],
+            True,
+            id="old-checkpoint-other-world",
+        ),
+        pytest.param(
+            [(_sharding((4,), (2,), (ShardSpec(0),)), (0, 1))],
+            True,
+            id="saved-as-a-sharded-dtensor",
+        ),
+    ],
+)
+def test_should_reshard_a_plain_target_unless_this_rank_saved_it_whole(
+    monkeypatch: pytest.MonkeyPatch,
+    groups: list[tuple[ShardingMetadata, tuple[int, ...]]],
+    expected: bool,
+) -> None:
+    _as_rank(monkeypatch, rank=0, world_size=2)
+
+    assert (
+        DefaultResharder().should_reshard(_saved(groups), {("weight",): _unannotated()})
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(_unannotated(shape=(5,)), id="shape"),
+        pytest.param(_unannotated(dtype="torch.bfloat16"), id="dtype"),
+        pytest.param(_sharding((4,), (1,), (ReplicateSpec(),)), id="kind"),
+    ],
+)
+def test_ranks_that_disagree_about_a_plain_tensor_fail_its_load(
+    monkeypatch: pytest.MonkeyPatch, other: ShardingMetadata
+) -> None:
+    _as_rank(monkeypatch, rank=0, world_size=2)
+    source = _saved([(_unannotated(), (0,)), (other, (1,))])
+    resharder = DefaultResharder()
+    target = {"weight": torch.zeros(4)}
+    target_metadata = resharder.extract_sharding_metadata("model", target)
+
+    with pytest.raises(ValueError, match=r"'weight'.*ranks \[0\].*ranks \[1\]"):
+        resharder.should_reshard(source, target_metadata)
+    with pytest.raises(ValueError, match="disagree"):
+        resharder.generate_load_plans("model", target, target_metadata, source)
+    # A path that is not loaded is not checked.
+    assert resharder.should_reshard(source, {}) is False
+
+
+def _save_ranks(
+    tmp_path: Path, rank_values: dict[int, dict[str, Any]]
+) -> dict[int, LayoutInfo | None]:
+    layouts: dict[int, LayoutInfo | None] = {}
+    for rank, value in rank_values.items():
+        torch.save(value, tmp_path / f"model_{rank}.pt")
+        layouts[rank] = LayoutInfo(f"model_{rank}.pt", TorchSerialization())
+    return layouts
+
+
+def test_plain_tensor_is_read_only_from_the_ranks_that_saved_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    value = torch.arange(4, dtype=torch.float32)
+    layouts = _save_ranks(
+        tmp_path, {0: {}, 1: {}, 2: {"weight": value}, 3: {"weight": value}}
+    )
+    source = _saved([(_unannotated(), (2, 3))], layouts)
+    _as_rank(monkeypatch, rank=0, world_size=4)
+    resharder = DefaultResharder()
+    target = {"weight": torch.zeros(4)}
+    target_metadata = resharder.extract_sharding_metadata("model", target)
+
+    assert resharder.should_reshard(source, target_metadata) is True
+    info = resharder.generate_load_plans("model", target, target_metadata, source)
+    assert {plan.src_rank for plan in info.nested_path_to_load_plans[("weight",)]} == {
+        2
+    }
+    missing = plan_and_execute(
+        resharder,
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata=target_metadata,
+        source_metadata=source,
+        target=target,
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(target["weight"], value)
+
+
+def test_plain_target_is_filled_from_saved_dtensor_shards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    full = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    saved_sharding = _sharding((4, 2), (2,), (ShardSpec(0),))
+    layouts = _save_ranks(
+        tmp_path,
+        {
+            rank: {"weight": _local_tensor(full, saved_sharding, rank)}
+            for rank in range(2)
+        },
+    )
+    source = _saved([(saved_sharding, (0, 1))], layouts)
+    _as_rank(monkeypatch, rank=0, world_size=1)
+    target = {"weight": torch.zeros(4, 2)}
+    target_metadata = DefaultResharder().extract_sharding_metadata("model", target)
+
+    assert DefaultResharder().should_reshard(source, target_metadata) is True
+    missing = plan_and_execute(
+        DefaultResharder(),
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata=target_metadata,
+        source_metadata=source,
+        target=target,
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(target["weight"], full)
+
+
+def test_dtensor_target_is_filled_from_a_saved_plain_tensor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    full = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    layouts = _save_ranks(tmp_path, {0: {}, 1: {"weight": full}})
+    source = _saved([(_unannotated((4, 2)), (1,))], layouts)
+    target_sharding = _sharding((4, 2), (2,), (ShardSpec(0),))
+    _as_rank(monkeypatch, rank=1, world_size=2)
+    target = {"weight": torch.zeros(2, 2)}
+
+    assert (
+        DefaultResharder().should_reshard(source, {("weight",): target_sharding})
+        is True
+    )
+    missing = plan_and_execute(
+        DefaultResharder(),
+        source_path=tmp_path,
+        item_key="model",
+        target_metadata={("weight",): target_sharding},
+        source_metadata=source,
+        target=target,
+        storage=LocalFileSystemStorageConfig(use_direct_io=False).create_storage(),
+    )
+
+    assert missing == []
+    torch.testing.assert_close(target["weight"], full[2:])

@@ -14,6 +14,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
+from torch_checkpointing._metadata_exchange import merge_metadata, prepare_metadata
 from torch_checkpointing.checkpoint_base import CheckpointInfo
 from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
@@ -24,6 +25,7 @@ from torch_checkpointing.distributed_metadata import (
     DistributedMetadata,
     GlobalObjectMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
     DeviceMeshSpec,
@@ -800,3 +802,48 @@ def test_from_dtensor_keeps_specs_of_different_meshes_apart(
         (0, 1),
         ("tp",),
     )
+
+
+def test_unannotated_tensor_metadata_records_exactly_the_ranks_that_save_it() -> None:
+    metadata = UnannotatedTensorShardingMetadata.from_tensor(
+        torch.zeros(2, 3, dtype=torch.bfloat16)
+    )
+    assert metadata == UnannotatedTensorShardingMetadata((2, 3), "torch.bfloat16")
+    assert metadata.equivalent_ranks is None
+    assert metadata._pack() == {
+        "type": "unannotated_tensor_v1",
+        "data": {"global_shape": [2, 3], "dtype": "torch.bfloat16"},
+    }
+
+    # Ranks 1 and 3 save the tensor; ranks 0 and 2 do not.
+    manager = DefaultMetadataManager(RankInfo(1, 4, 1, 4))
+    try:
+        local = {"model": {("weight",): metadata}}
+        assert manager._compact(local) == local
+        reports = {0: {}, 1: local, 2: {}, 3: local}
+        prepared = {
+            rank: prepare_metadata(report, report) for rank, report in reports.items()
+        }
+        headers = {rank: header for rank, (header, _) in prepared.items()}
+        blobs = {
+            key: value
+            for _, (_, held) in prepared.items()
+            for key, value in held.items()
+        }
+        merged = merge_metadata(headers, blobs)
+    finally:
+        manager.close()
+    item = DistributedItemMetadata(
+        nested_path_to_metadata=merged["model"],
+        rank_to_layout_info=dict.fromkeys(range(4)),
+    )
+    restored = DistributedMetadata.from_dict(
+        pickle.loads(
+            pickle.dumps(
+                DistributedMetadata(metadata={"model": item}, world_size=4).to_dict()
+            )
+        )
+    )
+
+    [group] = restored.metadata["model"].nested_path_to_metadata[("weight",)]
+    assert group == GlobalObjectMetadata(sharding_metadata=metadata, ranks=(1, 3))

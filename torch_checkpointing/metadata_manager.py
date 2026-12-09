@@ -204,7 +204,16 @@ class DefaultMetadataManager(MetadataManager):
     ) -> None:
         event_logger = EventLogger()
 
-        local_metadata = self.extract_object_metadata(checkpoint_info)
+        # Extraction can reject a local layout. Agree on the outcome before
+        # any rank enters the metadata exchange, using the existing cache vote.
+        extraction_error: Exception | None = None
+        try:
+            local_metadata = self.extract_object_metadata(checkpoint_info)
+        except Exception as error:
+            if not self._is_distributed():
+                raise
+            local_metadata = {}
+            extraction_error = error
 
         logger.info(
             f"MetadataManager: extracted metadata for {len(local_metadata)} paths",
@@ -215,7 +224,10 @@ class DefaultMetadataManager(MetadataManager):
         )
 
         layout_info = _resharded_item_layouts(checkpoint_info)
-        if self._all_ranks_agree(self._cache_matches(local_metadata, layout_info)):
+        cache_matches = extraction_error is None and self._cache_matches(
+            local_metadata, layout_info
+        )
+        if self._agree_metadata_cache(cache_matches, extraction_error):
             logger.info("MetadataManager: computed metadata is unchanged; keeping it")
             return
 
@@ -371,17 +383,41 @@ class DefaultMetadataManager(MetadataManager):
     def _is_distributed(self) -> bool:
         return self._rank_info.global_world_size > 1 and dist.is_initialized()
 
-    def _all_ranks_agree(self, value: bool) -> bool:
-        """Return True on every rank iff ``value`` is True on every rank."""
+    def _agree_metadata_cache(
+        self, cache_matches: bool, extraction_error: Exception | None
+    ) -> bool:
+        """Keep the cache only if every rank matches; report extraction errors first."""
         if not self._is_distributed():
-            return value
-        flag = torch.tensor(
-            [int(value)],
+            return cache_matches
+
+        # A failed extraction takes precedence over a cache miss. The normal
+        # path still uses a single MIN reduction, including when every rank hits.
+        local_status = (
+            0 if extraction_error is not None else (2 if cache_matches else 1)
+        )
+        status = torch.tensor(
+            [local_status],
             dtype=torch.int32,
             device=_collective_device(self._process_group),
         )
-        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self._process_group)
-        return bool(flag.item())
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self._process_group)
+        agreed_status = int(status.item())
+        if agreed_status != 0:
+            return agreed_status == 2
+
+        self.invalidate_computed_metadata()
+        message = None if extraction_error is None else str(extraction_error)
+        errors = self._all_gather_pickled_data(
+            message, process_group=self._process_group
+        )
+        if extraction_error is not None:
+            raise extraction_error
+        rank, message = next(
+            (rank, msg) for rank, msg in errors.items() if msg is not None
+        )
+        raise ValueError(
+            f"Rank {rank} could not extract checkpoint metadata: {message}"
+        )
 
     def _aggregate_metadata(
         self,

@@ -50,10 +50,12 @@ from typing_extensions import override
 from ._dtensor_utils import _compute_local_shape_and_chunks, _is_shard_like
 from ._plan_cache import _LayoutPlanCache
 from .checkpoint_layout import SafetensorsSerialization
+from .checkpointable import CheckpointableTensor
 from .distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from .dtensor_metadata import (
     DeviceMeshSpec,
@@ -69,6 +71,7 @@ from .resharding import (
     ReshardingInfo,
 )
 from .resharding_utils import (
+    check_unannotated_tensor_sources,
     convert_nested_path_dict_to_fqn,
     deduplicate_source_chunks,
 )
@@ -91,15 +94,78 @@ def _world_mesh_spec(device_type: str, world_size: int) -> DeviceMeshSpec:
     )
 
 
-def _replicated_tensor_metadata(tensor: torch.Tensor) -> DTensorShardingMetadata:
+def _is_legacy_whole_tensor(
+    source: ShardingMetadata, target: UnannotatedTensorShardingMetadata
+) -> bool:
+    """Whether ``source`` is how older checkpoints recorded the ``target`` tensor.
+
+    Older checkpoints recorded every plain tensor as a DTensor replicated over
+    a 1-D mesh of all ranks of the world that saved it. With the world size
+    unchanged, each rank's file holds that tensor whole, as before.
+    """
     world_size = dist.get_world_size() if dist.is_initialized() else 1
-    return DTensorShardingMetadata(
-        global_shape=tuple(tensor.shape),
-        dtype=str(tensor.dtype),
-        stride=tuple(tensor.stride()),
-        mesh_spec=_world_mesh_spec(tensor.device.type, world_size),
-        placements=(ReplicateSpec(),),
+    return (
+        isinstance(source, DTensorShardingMetadata)
+        and source.placements == (ReplicateSpec(),)
+        and source.global_shape == target.global_shape
+        and source.dtype == target.dtype
+        and source.mesh_spec
+        == _world_mesh_spec(source.mesh_spec.device_type, world_size)
     )
+
+
+def _holds_whole_tensor(
+    target: UnannotatedTensorShardingMetadata,
+    groups: list[GlobalObjectMetadata],
+    rank: int,
+) -> bool:
+    """Whether ``rank``'s own file holds the whole ``target`` tensor."""
+    return any(
+        (group.sharding_metadata == target and rank in group.ranks)
+        or _is_legacy_whole_tensor(group.sharding_metadata, target)
+        for group in groups
+    )
+
+
+def _whole_tensor_chunks(
+    metadata: UnannotatedTensorShardingMetadata,
+) -> tuple[TensorChunk, ...]:
+    """The single chunk of a tensor held whole, or none if it is empty."""
+    shape = metadata.global_shape
+    if 0 in shape:
+        return ()
+    zeros = (0,) * len(shape)
+    return (
+        TensorChunk(
+            global_shape=shape,
+            global_offset=zeros,
+            local_offset=zeros,
+            local_size=shape,
+        ),
+    )
+
+
+def _is_whole_checkpointable_tensor(
+    annotation: CheckpointableTensor, shape: tuple[int, ...]
+) -> bool:
+    """Whether one annotated shard covers the entire local and global tensor."""
+    zero_offset = (0,) * len(shape)
+    return (
+        annotation.global_shape == shape
+        and annotation.global_offsets == (zero_offset,)
+        and annotation.local_offsets == (zero_offset,)
+        and annotation.local_sizes == (shape,)
+    )
+
+
+_TensorMetadata = DTensorShardingMetadata | UnannotatedTensorShardingMetadata
+
+
+def _chunks_of(metadata: _TensorMetadata, rank: int) -> tuple[TensorChunk, ...]:
+    """Return this rank's chunks; unannotated tensors are held whole."""
+    if isinstance(metadata, UnannotatedTensorShardingMetadata):
+        return _whole_tensor_chunks(metadata)
+    return _local_chunks(metadata, rank)
 
 
 def _to_dtensor_placements(
@@ -330,13 +396,13 @@ class _LayoutPlan(NamedTuple):
     """The plans for one target layout against one list of source groups."""
 
     plans: tuple[LoadPlan, ...]
-    # False if a source group's sharding is not DTensor sharding.
+    # False if a source group's metadata cannot be planned by this resharder.
     reshardable: bool
     has_target_chunks: bool
 
 
 def _plan_layout(
-    target_sharding: DTensorShardingMetadata,
+    target_sharding: _TensorMetadata,
     source_groups: Sequence[GlobalObjectMetadata],
     current_rank: int,
 ) -> _LayoutPlan:
@@ -345,16 +411,21 @@ def _plan_layout(
     Source ranks whose chunks equal those of a rank already planned, as
     replicated ranks' do, are skipped.
     """
-    target_chunks = _local_chunks(target_sharding, current_rank)
+    target_chunks = _chunks_of(target_sharding, current_rank)
     targets = [(chunk, chunk.global_slice) for chunk in target_chunks]
     load_plans: list[LoadPlan] = []
     seen_source_chunks: set[tuple[TensorChunk, ...]] = set()
     for group in source_groups:
         src_sharding = group.sharding_metadata
-        if not isinstance(src_sharding, DTensorShardingMetadata):
+        if not isinstance(src_sharding, _TensorMetadata):
+            return _LayoutPlan((), False, bool(target_chunks))
+        if (
+            isinstance(src_sharding, UnannotatedTensorShardingMetadata)
+            or isinstance(target_sharding, UnannotatedTensorShardingMetadata)
+        ) and src_sharding.global_shape != target_sharding.global_shape:
             return _LayoutPlan((), False, bool(target_chunks))
         for src_rank in group.ranks:
-            src_chunks = _local_chunks(src_sharding, src_rank)
+            src_chunks = _chunks_of(src_sharding, src_rank)
             if src_chunks in seen_source_chunks:
                 continue
             seen_source_chunks.add(src_chunks)
@@ -379,9 +450,15 @@ class DefaultResharder(Resharder):
         item_key: str,
         item_value: Any,
     ) -> dict[NestedPath, ShardingMetadata]:
-        """Extract DTensorShardingMetadata for all tensor leaves in the item.
+        """Extract sharding metadata for all tensor leaves in the item.
 
-        Plain tensors are represented as replicated over the default process group.
+        Each DTensor gets DTensorShardingMetadata. A tensor with no sharding
+        annotation, and a ``CheckpointableTensor`` whose one declared shard is
+        its whole local tensor at offset zero (so the annotation describes no
+        real sharding), both get UnannotatedTensorShardingMetadata. A
+        ``CheckpointableTensor`` describing genuine sharding, padding, or more
+        than one shard raises instead of silently dropping the path: use
+        CheckpointableTensorResharder for such items.
 
         Args:
             item_key: The checkpoint item key (e.g., "model", "optimizer").
@@ -389,6 +466,10 @@ class DefaultResharder(Resharder):
 
         Returns:
             Dictionary mapping NestedPath to ShardingMetadata for each tensor.
+
+        Raises:
+            ValueError: If a ``CheckpointableTensor`` leaf's annotation
+                describes real sharding, padding, or several shards.
         """
         result: dict[NestedPath, ShardingMetadata] = {}
         plain_tensor_paths: list[NestedPath] = []
@@ -397,7 +478,19 @@ class DefaultResharder(Resharder):
             if isinstance(obj, DTensor):
                 result[path.nested_path] = DTensorShardingMetadata.from_dtensor(obj)
             elif isinstance(obj, torch.Tensor):
-                result[path.nested_path] = _replicated_tensor_metadata(obj)
+                if isinstance(obj, CheckpointableTensor) and not (
+                    _is_whole_checkpointable_tensor(obj, tuple(obj.shape))
+                ):
+                    raise ValueError(
+                        f"{path} has a CheckpointableTensor annotation that "
+                        "DefaultResharder cannot interpret: it describes a "
+                        "sharded, padded, or multi-shard tensor rather than a "
+                        "whole one. Use CheckpointableTensorResharder for "
+                        "this item instead."
+                    )
+                result[path.nested_path] = (
+                    UnannotatedTensorShardingMetadata.from_tensor(obj)
+                )
                 plain_tensor_paths.append(path.nested_path)
 
         walk_checkpoint_structure(
@@ -409,7 +502,7 @@ class DefaultResharder(Resharder):
         if plain_tensor_paths:
             logger.warning(
                 "Found %s plain tensors in checkpoint item %r; treating them as "
-                "replicated tensors. sample_paths=%s",
+                "whole tensors held by each rank that saves them. sample_paths=%s",
                 len(plain_tensor_paths),
                 item_key,
                 plain_tensor_paths[:10],
@@ -422,7 +515,20 @@ class DefaultResharder(Resharder):
         source_metadata: DistributedItemMetadata | None,
         target_metadata: dict[NestedPath, ShardingMetadata] | None,
     ) -> bool:
-        """Reshard every safetensors source, even one whose sharding matches."""
+        """Reshard unless this rank's own file holds each target as it is now.
+
+        A DTensor target matches a source group with equal metadata. A plain
+        tensor target matches only if this rank saved the same whole tensor,
+        or, for older checkpoints, if it was recorded as replicated over the
+        same world. Every safetensors source is resharded, even one whose
+        sharding matches.
+
+        Raises:
+            ValueError: If the ranks that saved a requested plain tensor
+                disagree about it.
+        """
+        if source_metadata is not None and target_metadata is not None:
+            check_unannotated_tensor_sources(target_metadata, source_metadata)
         # Safetensors stores bare tensors, so saving a DTensor drops its wrapper.
         # A direct read cannot tell the resulting local shard from a whole tensor;
         # only the resharder, which takes sharding from metadata, can place it.
@@ -436,7 +542,25 @@ class DefaultResharder(Resharder):
             )
         ):
             return True
-        return super().should_reshard(source_metadata, target_metadata)
+        if source_metadata is None or target_metadata is None:
+            return False
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        matched_plain: set[tuple[int, UnannotatedTensorShardingMetadata]] = set()
+        for nested_path, target_sharding in target_metadata.items():
+            groups = source_metadata.nested_path_to_metadata.get(nested_path)
+            if groups is None:
+                continue
+            if isinstance(target_sharding, UnannotatedTensorShardingMetadata):
+                key = (id(groups), target_sharding)
+                if key not in matched_plain:
+                    if not _holds_whole_tensor(target_sharding, groups, rank):
+                        return True
+                    matched_plain.add(key)
+            elif not any(
+                group.sharding_metadata == target_sharding for group in groups
+            ):
+                return True
+        return False
 
     @override
     def generate_load_plans(
@@ -457,6 +581,7 @@ class DefaultResharder(Resharder):
         Returns:
             ReshardingInfo binding each planned path to its target tensor.
         """
+        check_unannotated_tensor_sources(target_metadata, source_metadata)
         load_plans, non_reshardable_paths = self._plan_from_metadata(
             target_metadata, source_metadata
         )
@@ -500,8 +625,10 @@ class DefaultResharder(Resharder):
         layout_plans = _LayoutPlanCache[_LayoutPlan]()
 
         for nested_path, target_sharding in target_metadata.items():
-            # Both source and target must be DTensorShardingMetadata
-            if not isinstance(target_sharding, DTensorShardingMetadata):
+            if not isinstance(
+                target_sharding,
+                (DTensorShardingMetadata, UnannotatedTensorShardingMetadata),
+            ):
                 non_reshardable_paths.append(nested_path)
                 continue
 

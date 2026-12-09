@@ -24,11 +24,14 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TYPE_CHECKING
 
 from .checkpoint_layout import default_torch_layout_info, LayoutInfo
 from .logging_utils import EventLogger, EventType
 from .types import CheckpointPath, NestedPath
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +144,45 @@ class ShardingMetadata(ABC):
             )
         metadata_cls = ShardingMetadata._registry[t]
         return metadata_cls.from_dict(packed["data"])
+
+
+@dataclass(frozen=True)
+class UnannotatedTensorShardingMetadata(
+    ShardingMetadata, type_name="unannotated_tensor_v1"
+):
+    """Metadata for a plain tensor that carries no sharding annotation.
+
+    A rank that records it holds the whole tensor. Ranks that record equal
+    metadata for a path hold replicas of the same tensor; ranks that record
+    nothing for the path do not hold it. Because the holders are exactly the
+    ranks that record the metadata, it is never compacted by rank.
+
+    Attributes:
+        global_shape: Shape of the tensor.
+        dtype: String form of the tensor's dtype, such as ``"torch.float32"``.
+    """
+
+    global_shape: tuple[int, ...]
+    dtype: str
+
+    @classmethod
+    def from_tensor(cls, tensor: "torch.Tensor") -> "UnannotatedTensorShardingMetadata":
+        """Describe ``tensor``, which this rank holds whole."""
+        return cls(global_shape=tuple(tensor.shape), dtype=str(tensor.dtype))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert the metadata to a JSON-compatible dictionary."""
+        return {"global_shape": list(self.global_shape), "dtype": self.dtype}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "UnannotatedTensorShardingMetadata":
+        """Create metadata from a serialized dictionary."""
+        return cls(global_shape=tuple(d["global_shape"]), dtype=d["dtype"])
+
+    @property
+    def equivalent_ranks(self) -> tuple[int, ...] | None:
+        """None: the ranks that record the metadata are the ones that hold it."""
+        return None
 
 
 # Type alias for metadata of all sharded objects within one checkpoint item

@@ -33,10 +33,15 @@ from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
     SafetensorsSerialization,
 )
+from torch_checkpointing.checkpointable_tensor_metadata import (
+    CheckpointableTensorShardingMetadata,
+)
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
     DistributedMetadata,
     GlobalObjectMetadata,
+    ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
     DTensorShardingMetadata,
@@ -1715,3 +1720,197 @@ def test_consolidate_hf_safetensors_rejects_input_output_path_overlap(
             fqn_to_index_mapping={"weight": 1},
             item_key="model",
         )
+
+
+def _write_groups_metadata(
+    checkpoint_path: Path,
+    nested_path_to_groups: dict[
+        NestedPath, list[tuple[ShardingMetadata, tuple[int, ...]]]
+    ],
+    rank_to_file_path: dict[int, str | None],
+) -> None:
+    metadata = DistributedMetadata(
+        metadata={
+            "model": DistributedItemMetadata(
+                nested_path_to_metadata={
+                    path: [
+                        GlobalObjectMetadata(sharding_metadata=metadata, ranks=ranks)
+                        for metadata, ranks in groups
+                    ]
+                    for path, groups in nested_path_to_groups.items()
+                },
+                rank_to_layout_info={
+                    rank: _layout(file_path) if file_path is not None else None
+                    for rank, file_path in rank_to_file_path.items()
+                },
+            )
+        },
+        world_size=len(rank_to_file_path),
+    )
+    with open(checkpoint_path / "metadata.pkl", "wb") as f:
+        pickle.dump(metadata.to_dict(), f)
+
+
+def _unannotated_metadata(tensor: torch.Tensor) -> UnannotatedTensorShardingMetadata:
+    return UnannotatedTensorShardingMetadata(
+        global_shape=tuple(tensor.shape), dtype=str(tensor.dtype)
+    )
+
+
+def test_consolidate_hf_safetensors_exports_unannotated_subset_alongside_dtensor(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    expert = torch.arange(6, dtype=torch.bfloat16).reshape(3, 2)
+    # Ranks 0 and 1 shard the DTensor; only ranks 1 and 2 hold the unannotated
+    # tensor, so rank 0's file lacks it and rank 2's file holds nothing else.
+    safetensors_save_file(
+        {"weight": weight[:2].contiguous()},
+        checkpoint_path / "model_0.safetensors",
+    )
+    safetensors_save_file(
+        {"weight": weight[2:].contiguous(), "expert": expert},
+        checkpoint_path / "model_1.safetensors",
+    )
+    safetensors_save_file(
+        {"expert": expert},
+        checkpoint_path / "model_2.safetensors",
+    )
+    _write_groups_metadata(
+        checkpoint_path,
+        {
+            ("weight",): [(_dtensor_metadata(), (0, 1))],
+            ("expert",): [(_unannotated_metadata(expert), (1, 2))],
+        },
+        rank_to_file_path={rank: f"model_{rank}.safetensors" for rank in range(3)},
+    )
+
+    consolidate_hf_safetensors_checkpoint(
+        os.fspath(checkpoint_path),
+        fqn_to_index_mapping={"weight": 1, "expert": 1},
+    )
+
+    output_file = checkpoint_path / "model-00001-of-00001.safetensors"
+    consolidated = safetensors_load_file(output_file)
+    torch.testing.assert_close(consolidated["weight"], weight)
+    torch.testing.assert_close(consolidated["expert"], expert)
+    with open(checkpoint_path / "model.safetensors.index.json") as f:
+        index = json.load(f)
+    assert index["weight_map"] == {
+        "weight": output_file.name,
+        "expert": output_file.name,
+    }
+    assert index["metadata"]["total_size"] == weight.nbytes + expert.nbytes
+
+
+def test_consolidate_hf_safetensors_validates_every_unannotated_holder(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    expert = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    safetensors_save_file({"expert": expert}, checkpoint_path / "model_0.safetensors")
+    safetensors_save_file(
+        {"expert": expert.reshape(2, 3)}, checkpoint_path / "model_1.safetensors"
+    )
+    _write_groups_metadata(
+        checkpoint_path,
+        {("expert",): [(_unannotated_metadata(expert), (0, 1))]},
+        rank_to_file_path={0: "model_0.safetensors", 1: "model_1.safetensors"},
+    )
+
+    with pytest.raises(ValueError, match="safetensors shape"):
+        consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path))
+
+
+@pytest.mark.parametrize(
+    ("groups", "match"),
+    [
+        pytest.param(
+            [
+                (_unannotated_metadata(torch.ones(4, 2)), (1,)),
+                (_dtensor_metadata(placements=(ReplicateSpec(),)), (0,)),
+            ],
+            "cannot mix unannotated tensor metadata",
+            id="mixed_with_dtensor",
+        ),
+        pytest.param(
+            [
+                (_unannotated_metadata(torch.ones(4, 2)), (0,)),
+                (_unannotated_metadata(torch.ones(2, 4)), (1,)),
+            ],
+            "exactly one metadata group",
+            id="conflicting_shapes",
+        ),
+        pytest.param(
+            [
+                (_unannotated_metadata(torch.ones(4, 2)), (0,)),
+                (
+                    _unannotated_metadata(torch.ones(4, 2, dtype=torch.float16)),
+                    (1,),
+                ),
+            ],
+            "exactly one metadata group",
+            id="conflicting_dtypes",
+        ),
+        pytest.param(
+            [(_unannotated_metadata(torch.ones(4, 2)), ())],
+            "Missing source ranks for FQN 'weight'",
+            id="no_ranks",
+        ),
+    ],
+)
+def test_consolidate_hf_safetensors_rejects_invalid_unannotated_groups(
+    tmp_path: Path,
+    groups: list[tuple[ShardingMetadata, tuple[int, ...]]],
+    match: str,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    for rank in range(2):
+        safetensors_save_file(
+            {"weight": torch.ones(4, 2)},
+            checkpoint_path / f"model_{rank}.safetensors",
+        )
+    _write_groups_metadata(
+        checkpoint_path,
+        {("weight",): groups},
+        rank_to_file_path={0: "model_0.safetensors", 1: "model_1.safetensors"},
+    )
+
+    with pytest.raises(ValueError, match=match):
+        consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path))
+    assert not (checkpoint_path / "model.safetensors.index.json").exists()
+
+
+def test_consolidate_hf_safetensors_rejects_checkpointable_tensor_metadata(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    safetensors_save_file(
+        {"weight": torch.ones(4, 2)}, checkpoint_path / "model_0.safetensors"
+    )
+    _write_groups_metadata(
+        checkpoint_path,
+        {
+            ("weight",): [
+                (
+                    CheckpointableTensorShardingMetadata(
+                        global_shape=(4, 2),
+                        global_offsets=((0, 0),),
+                        local_offsets=((0, 0),),
+                        local_sizes=((4, 2),),
+                        dtype=str(torch.float32),
+                    ),
+                    (0,),
+                )
+            ]
+        },
+        rank_to_file_path={0: "model_0.safetensors"},
+    )
+
+    with pytest.raises(AssertionError, match="only supports DTensor metadata"):
+        consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path))

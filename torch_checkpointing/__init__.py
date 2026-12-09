@@ -51,6 +51,7 @@ from .distributed_metadata import (  # noqa: F401
     GlobalObjectMetadata,
     ItemMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from .dtensor_metadata import (  # noqa: F401
     _PlacementSpec,

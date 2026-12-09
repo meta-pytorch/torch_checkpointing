@@ -31,6 +31,12 @@ from torch_checkpointing.checkpoint_layout import (
 from torch_checkpointing.checkpoint_reader import (
     CheckpointReader,
 )
+from torch_checkpointing.checkpointable_tensor_metadata import (
+    CheckpointableTensorShardingMetadata,
+)
+from torch_checkpointing.checkpointable_tensor_resharder import (
+    CheckpointableTensorResharder,
+)
 from torch_checkpointing.default_load_plan_executor import DefaultLoadPlanExecutor
 from torch_checkpointing.default_resharder import DefaultResharder
 from torch_checkpointing.distributed_metadata import (
@@ -38,6 +44,7 @@ from torch_checkpointing.distributed_metadata import (
     DistributedMetadata,
     GlobalObjectMetadata,
     ShardingMetadata,
+    UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
     DeviceMeshSpec,
@@ -53,6 +60,17 @@ from torch_checkpointing.metadata_serialization import METADATA_FILE_NAME
 from torch_checkpointing.resharding import Resharder, ReshardingInfo
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from torch_checkpointing.types import NestedPath, RankInfo, STATE_DICT
+
+
+def _replicated_sharding(value: torch.Tensor) -> DTensorShardingMetadata:
+    """``value`` as a DTensor replicated over a one-rank CPU mesh."""
+    return DTensorShardingMetadata(
+        global_shape=tuple(value.shape),
+        dtype=str(value.dtype),
+        stride=tuple(value.stride()),
+        mesh_spec=DeviceMeshSpec(device_type="cpu", mesh_shape=(1,), mesh_data=(0,)),
+        placements=(ReplicateSpec(),),
+    )
 
 
 def _read_wrapper(
@@ -640,10 +658,7 @@ class TestCheckpointReader(TestCase):
 
         source_value = torch.arange(8, dtype=torch.float32)
         resharder = DefaultResharder()
-        source_sharding = resharder.extract_sharding_metadata(
-            "model", {"weight": source_value}
-        )[("weight",)]
-        assert isinstance(source_sharding, DTensorShardingMetadata)
+        source_sharding = _replicated_sharding(source_value)
         target_sharding = replace(source_sharding, placements=(ShardSpec(0),))
         source_distributed_metadata = DistributedMetadata(
             metadata={
@@ -1317,10 +1332,7 @@ def test_reader_plans_every_resharded_item_then_executes_them_in_one_batch(
     target_metadata = {}
     for key, value in values.items():
         torch.save({"weight": value}, tmp_path / f"{key}_0.pt")
-        source_sharding = DefaultResharder().extract_sharding_metadata(
-            key, {"weight": value}
-        )[("weight",)]
-        assert isinstance(source_sharding, DTensorShardingMetadata)
+        source_sharding = _replicated_sharding(value)
         source_metadata[key] = DistributedItemMetadata(
             nested_path_to_metadata={
                 ("weight",): [
@@ -1369,6 +1381,128 @@ def test_reader_plans_every_resharded_item_then_executes_them_in_one_batch(
     torch.testing.assert_close(model, values["model"])
     torch.testing.assert_close(embedding.local, values["embedding"])
     assert loaded["epoch"] == {"step": 9}
+    assert missing == []
+
+
+def _write_metadata(
+    path: Path,
+    groups: list[tuple[ShardingMetadata, tuple[int, ...]]],
+    world_size: int,
+) -> None:
+    """Record ``groups`` as the saved metadata of the ``model`` item's ``weight``."""
+    item = DistributedItemMetadata(
+        nested_path_to_metadata={
+            ("weight",): [
+                GlobalObjectMetadata(sharding_metadata=metadata, ranks=ranks)
+                for metadata, ranks in groups
+            ]
+        },
+        rank_to_layout_info={
+            rank: LayoutInfo(f"model_{rank}.pt", TorchSerialization())
+            for rank in range(world_size)
+        },
+    )
+    with open(path / METADATA_FILE_NAME, "wb") as stream:
+        pickle.dump(
+            DistributedMetadata(
+                metadata={"model": item}, world_size=world_size
+            ).to_dict(),
+            stream,
+        )
+
+
+def _read_model(path: Path, resharder: Resharder, target: dict[str, Any]) -> Any:
+    reader = CheckpointReader(
+        rank_info=RankInfo(
+            global_rank=0, global_world_size=1, role_rank=0, role_world_size=1
+        ),
+        storage_config=LocalFileSystemStorageConfig(use_direct_io=False),
+    )
+    return reader.read(
+        str(path),
+        CheckpointInfo(
+            checkpoint_items={
+                "model": CheckpointItem(value=target, resharder=resharder)
+            }
+        ).for_reads({"model": resharder.extract_sharding_metadata("model", target)}),
+    )
+
+
+_PLAIN = UnannotatedTensorShardingMetadata(global_shape=(4,), dtype="torch.float32")
+
+
+@pytest.mark.parametrize(
+    "resharder_type", [DefaultResharder, CheckpointableTensorResharder]
+)
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(replace(_PLAIN, global_shape=(5,)), id="shape"),
+        pytest.param(replace(_PLAIN, dtype="torch.bfloat16"), id="dtype"),
+        pytest.param(
+            CheckpointableTensorShardingMetadata(
+                global_shape=(4,),
+                global_offsets=((0,),),
+                local_offsets=((0,),),
+                local_sizes=((4,),),
+                dtype="torch.float32",
+            ),
+            id="kind",
+        ),
+    ],
+)
+@pytest.mark.parametrize("this_rank_saved_it", [True, False])
+def test_ranks_that_disagree_about_a_plain_tensor_fail_before_any_read(
+    tmp_path: Path,
+    resharder_type: type[Resharder],
+    other: ShardingMetadata,
+    this_rank_saved_it: bool,
+) -> None:
+    # No rank file exists: a direct read or a planned load would fail differently.
+    _write_metadata(
+        tmp_path,
+        [(_PLAIN, (0,) if this_rank_saved_it else (2,)), (other, (1,))],
+        world_size=3,
+    )
+
+    with pytest.raises(ValueError, match="'weight'.*disagree"):
+        _read_model(tmp_path, resharder_type(), {"weight": torch.zeros(4)})
+
+
+@pytest.mark.parametrize(
+    "resharder_type", [DefaultResharder, CheckpointableTensorResharder]
+)
+@pytest.mark.parametrize(
+    "saved",
+    [
+        pytest.param(_PLAIN, id="unannotated"),
+        pytest.param(
+            DTensorShardingMetadata(
+                global_shape=(4,),
+                dtype="torch.float32",
+                stride=(1,),
+                mesh_spec=DeviceMeshSpec(
+                    device_type="cpu", mesh_shape=(1,), mesh_data=(0,)
+                ),
+                placements=(ReplicateSpec(),),
+            ),
+            id="older-replicated-over-the-world",
+        ),
+    ],
+)
+def test_plain_tensor_this_rank_saved_is_read_directly_with_its_siblings(
+    tmp_path: Path, resharder_type: type[Resharder], saved: ShardingMetadata
+) -> None:
+    value = torch.arange(4, dtype=torch.float32)
+    torch.save({"weight": value, "step": 9}, tmp_path / "model_0.pt")
+    _write_metadata(tmp_path, [(saved, (0,))], world_size=1)
+    target: dict[str, Any] = {"weight": torch.zeros(4), "step": 0}
+
+    loaded, missing = _read_model(tmp_path, resharder_type(), target)
+
+    # Only a direct read restores the non-tensor sibling.
+    assert loaded["model"]["step"] == 9
+    torch.testing.assert_close(target["weight"], value)
     assert missing == []
 
 
