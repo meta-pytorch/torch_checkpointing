@@ -412,6 +412,11 @@ def _copy_source_tensor_slice(
     _copy_strided(stream, start, strides, source, target, chunk)
 
 
+def _should_pin_chunks(on_accelerator: bool) -> bool:
+    """Return whether offset-read staging chunks should be host-pinned."""
+    return on_accelerator and pin_memory_utils.can_pin_memory()
+
+
 @contextlib.contextmanager
 def _chunk_pool(
     count: int, chunk_bytes: int, pin: bool
@@ -660,7 +665,9 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
             # after the workers, so no chunk is unpinned while one is in use.
             with (
                 _chunk_pool(
-                    max_workers, self._read_chunk_bytes, pin=caller_stream is not None
+                    max_workers,
+                    self._read_chunk_bytes,
+                    pin=_should_pin_chunks(caller_stream is not None),
                 ) as chunks,
                 ThreadPoolExecutor(
                     max_workers=max_workers, thread_name_prefix="ckpt-read"

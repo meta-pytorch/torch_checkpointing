@@ -31,6 +31,7 @@ from torch_checkpointing.checkpoint_layout import (
 )
 from torch_checkpointing.default_load_plan_executor import (
     _default_file_read_workers,
+    _should_pin_chunks,
     _validate_source_slice_bounds,
     DefaultLoadPlanExecutor,
     ReshardingReadStrategy,
@@ -1357,6 +1358,20 @@ def test_transposed_source_is_read_once_in_file_order() -> None:
     torch.testing.assert_close(target, source)
     chunk_bytes_read = sum(len(call.args[2]) for call in read_exact.call_args_list)
     assert chunk_bytes_read == source.numel() * source.element_size()
+
+
+@pytest.mark.parametrize(
+    ("on_accelerator", "can_pin", "expected"),
+    [(False, True, False), (True, False, False), (True, True, True)],
+)
+def test_should_pin_chunks_requires_accelerator_and_pin_support(
+    on_accelerator: bool, can_pin: bool, expected: bool
+) -> None:
+    with patch(
+        "torch_checkpointing.default_load_plan_executor.pin_memory_utils.can_pin_memory",
+        return_value=can_pin,
+    ):
+        assert _should_pin_chunks(on_accelerator) is expected
 
 
 @pytest.mark.gpus_needed_1
