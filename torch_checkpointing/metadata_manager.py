@@ -493,63 +493,18 @@ class DefaultMetadataManager(MetadataManager):
         process_group: ProcessGroup | None = None,
     ) -> dict[int, Any]:
         """
-        All-gather pickled data across all ranks.
-
-        This helper method handles the common pattern of:
-        1. Serializing data with pickle
-        2. Prepending size information
-        3. Finding max size across ranks
-        4. Padding and converting to tensor
-        5. All-gathering tensors
-        6. Deserializing from all ranks
+        All-gather picklable data across all ranks.
 
         Args:
-            data: Data to serialize and gather (must be picklable)
+            data: Data to gather (must be picklable)
             process_group: Process group for distributed coordination
 
         Returns:
-            Dict mapping rank to deserialized data from that rank
+            Dict mapping rank to the data from that rank
         """
-        world_size = dist.get_world_size(process_group)
-        device = _collective_device(process_group)
-
-        # Step 1: Serialize local data using pickle
-        data_bytes = pickle.dumps(data)
-        data_size = len(data_bytes)
-
-        # Prepend data with its size (8 bytes for int64)
-        size_bytes = data_size.to_bytes(8, byteorder="little")
-        prefixed_data = size_bytes + data_bytes
-
-        # Use all_reduce with max operation to find the maximum total size across all ranks
-        total_size = len(prefixed_data)
-        max_size_tensor = torch.tensor([total_size], dtype=torch.int64, device=device)
-        dist.all_reduce(max_size_tensor, op=dist.ReduceOp.MAX, group=process_group)
-        max_size = int(max_size_tensor.item())
-
-        # Pad prefixed data and convert to tensor
-        padded_bytes = prefixed_data + b"\0" * (max_size - len(prefixed_data))
-        data_tensor = torch.frombuffer(padded_bytes, dtype=torch.uint8).to(device)
-
-        # All-gather data tensors
-        all_data_tensors = [torch.zeros_like(data_tensor) for _ in range(world_size)]
-        dist.all_gather(all_data_tensors, data_tensor, group=process_group)
-
-        # Step 2: Deserialize data from all ranks using pickle
-        all_ranks_data = {}
-        for rank, tensor in enumerate(all_data_tensors):
-            tensor_bytes = tensor.cpu().numpy().tobytes()
-
-            # Extract size from first 8 bytes
-            actual_size = int.from_bytes(tensor_bytes[:8], byteorder="little")
-
-            # Extract actual data (skip size prefix)
-            data_bytes = tensor_bytes[8 : 8 + actual_size]
-
-            # Deserialize using pickle
-            all_ranks_data[rank] = pickle.loads(data_bytes)
-
-        return all_ranks_data
+        gathered: list[Any] = [None] * dist.get_world_size(process_group)
+        dist.all_gather_object(gathered, data, group=process_group)
+        return dict(enumerate(gathered))
 
     def _aggregate_metadata_across_ranks(
         self,
