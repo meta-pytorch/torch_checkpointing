@@ -536,3 +536,13 @@ def test_direct_io_refusal_covers_reads_and_writes(
 
     # The refusal in one direction stops O_DIRECT attempts in the other.
     assert direct_opens == [str(path)]
+
+
+def test_file_exists_answers_for_a_file_name(tmp_path: Path) -> None:
+    storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
+    (tmp_path / "manifest.json").write_bytes(b"{}")
+    assert storage.file_exists(tmp_path / "manifest.json")
+    assert not storage.file_exists(tmp_path / "manifest.json.gz")
+    # A directory passed by mistake is not a file, as on an object store.
+    assert storage.exists(tmp_path)
+    assert not storage.file_exists(tmp_path)

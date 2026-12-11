@@ -376,6 +376,15 @@ class LocalFileSystemStorage(Storage):
         return os.path.getsize(path)
 
     @override
+    def file_exists(self, path: Path) -> bool:
+        """Check if a file exists. A directory is not a file.
+
+        A caller that passes a directory by mistake gets False here, as it
+        does from an object store, so a test on local files catches it.
+        """
+        return self.exists(path) and not self.isdir(path)
+
+    @override
     def isdir(self, path: Path) -> bool:
         """Check if path is a directory."""
         return os.path.isdir(path)

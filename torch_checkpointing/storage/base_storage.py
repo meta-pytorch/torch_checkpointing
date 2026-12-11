@@ -247,6 +247,23 @@ class Storage(ABC):
         """Check if a file or directory exists."""
         pass
 
+    def file_exists(self, path: Path) -> bool:
+        """Check if a file exists, for a path that can only name a non-empty file.
+
+        Use it for a name that is a non-empty file whenever it is present,
+        such as a manifest. The default asks ``exists``. A backend overrides
+        it when it can answer for a file with less work than ``exists``, which
+        also has to recognize a directory: an object store can answer with one
+        metadata request and no listing.
+
+        Do not use it for a directory or for an empty marker. An object store
+        can record a directory as an empty object, so one metadata request
+        may not tell an empty marker from a directory. A backend that can
+        tell answers False for a directory; the default answers ``exists``.
+        Use ``isdir`` for a directory and ``exists`` for an empty marker.
+        """
+        return self.exists(path)
+
     @abstractmethod
     def getsize(self, path: Path) -> int:
         """Get the size of a file in bytes.
