@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from unittest import mock
 
+import fsspec
 import pytest
 import torch
 import torch_checkpointing.checkpoint_writer as checkpoint_writer_module
@@ -40,7 +41,10 @@ from torch_checkpointing.checkpoint_writer import (
     CheckpointWriterConfig,
     DEFAULT_TEMP_DIR_PREFIX,
 )
-from torch_checkpointing.logging_utils import EventLogger
+from torch_checkpointing.logging_utils import EventLogger, EventType, ExtraFields
+from torch_checkpointing.metadata_serialization import METADATA_FILE_NAME
+from torch_checkpointing.storage.base_storage import StorageConfig
+from torch_checkpointing.storage.fsspec_storage import FsspecStorageConfig
 from torch_checkpointing.storage.filesystem import (
     LocalFileSystemStorage,
     LocalFileSystemStorageConfig,
@@ -208,6 +212,16 @@ class TestCheckpointWriterConfig(TestCase):
         self.assertEqual(options.file_write_max_threads, 1)
         self.assertEqual(options.temp_dir_prefix, DEFAULT_TEMP_DIR_PREFIX)
         self.assertTrue(options.write_to_temp_dir)
+        self.assertFalse(options.replace_existing)
+
+    def test_replace_existing_requires_temp_dir(self):
+        """replace_existing needs a staging directory to commit from, which
+        dropping the barrier also takes away."""
+        with self.assertRaisesRegex(ValueError, "replace_existing"):
+            CheckpointWriterConfig(replace_existing=True, write_to_temp_dir=False)
+        with pytest.warns(UserWarning, match="write_to_temp_dir"):
+            with self.assertRaisesRegex(ValueError, "replace_existing"):
+                CheckpointWriterConfig(replace_existing=True, barrier_config=None)
 
     def test_custom_values(self):
         """Test that CheckpointWriterConfig can be initialized with custom values."""
@@ -316,11 +330,12 @@ class TestCheckpointWriter(TestCase):
         probe: _ConcurrencyProbe,
         *,
         file_write_max_threads: int = 1,
-        storage_config: _ProbeStorageConfig | None = None,
+        storage_config: StorageConfig | None = None,
         barrier_config: BarrierConfig | None = None,
         temp_dir_prefix: str = DEFAULT_TEMP_DIR_PREFIX,
         pre_finalize_callback=None,
         finalize_callback=None,
+        replace_existing: bool = False,
     ) -> CheckpointWriter:
         if storage_config is None:
             storage_config = _ProbeStorageConfig(probe)
@@ -333,6 +348,7 @@ class TestCheckpointWriter(TestCase):
                     # These cases are about what reaches storage, so they stage
                     # only when the caller asked for a barrier to commit behind.
                     write_to_temp_dir=barrier_config is not None,
+                    replace_existing=replace_existing,
                 ),
                 rank_info=self.rank_info,
                 storage_config=storage_config,
@@ -468,6 +484,8 @@ class TestCheckpointWriter(TestCase):
         expected_tmp_path = Path(self.temp_dir) / f"{prefix}checkpoint_0003000"
         mock_pre_finalize_callback = mock.MagicMock()
         mock_finalize_callback = mock.MagicMock()
+        expected_tmp_path.mkdir()
+        (expected_tmp_path / "model_99.pt").write_bytes(b"orphan")
         probe = probe = _ConcurrencyProbe(1)
         writer = self._writer(
             probe,
@@ -476,6 +494,12 @@ class TestCheckpointWriter(TestCase):
             pre_finalize_callback=mock_pre_finalize_callback,
             finalize_callback=mock_finalize_callback,
         )
+        writer._storage = mock.Mock(wraps=writer._storage)
+        calls_at_barrier: list[int] = []
+        writer._barrier = mock.Mock()
+        writer._barrier.execute_barrier.side_effect = lambda _t: (
+            calls_at_barrier.append(len(writer._storage.mock_calls))
+        )
         writer.write(str(final_path), self._raw_checkpoint_info())
         self.assertEqual(mock_pre_finalize_callback.call_count, 1)
         self.assertEqual(
@@ -483,10 +507,222 @@ class TestCheckpointWriter(TestCase):
         )
         self.assertEqual(mock_finalize_callback.call_count, 1)
         self.assertEqual(mock_finalize_callback.call_args.args[0].path, str(final_path))
+        # Clearing a leftover staging dir and committing are rank 0's: rank 1
+        # touches storage only between the staging and write barriers.
+        self.assertEqual(calls_at_barrier[0], 0)
+        self.assertEqual(len(writer._storage.mock_calls), calls_at_barrier[-1])
+        self.assertTrue((expected_tmp_path / "model_99.pt").exists())
 
         # Not renamed -- temp dir still exists
         self.assertFalse(final_path.exists())
         self.assertTrue(expected_tmp_path.exists())
+
+    def test_write_clears_a_leftover_staging_dir_before_writing(self):
+        final_path = Path(self.temp_dir) / "checkpoint_0006000"
+        leftover = Path(self.temp_dir) / "tmp_checkpoint_0006000"
+        leftover.mkdir()
+        (leftover / "model_99.pt").write_bytes(b"orphan")
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+        seen = []
+        writer._barrier = mock.Mock()
+        writer._barrier.execute_barrier.side_effect = lambda _t: seen.append(
+            (leftover / "model_99.pt").exists()
+        )
+        writer.write(str(final_path), self._raw_checkpoint_info())
+        self.assertFalse(seen[0])  # cleared before the staging barrier
+        self.assertEqual(
+            sorted(p.name for p in final_path.iterdir()),
+            ["first.bin", "metadata.bin", "second.bin"],
+        )
+        self.assertFalse(leftover.exists())
+
+    def test_staging_barrier_emits_one_barrier_event_pair(self):
+        """The staging barrier logs only its latency, so barrier events still pair once."""
+        final_path = Path(self.temp_dir) / "checkpoint_0006500"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+
+        with mock.patch.object(checkpoint_writer_module.logger, "info") as info:
+            writer.write(str(final_path), self._raw_checkpoint_info())
+
+        extras = [
+            call.kwargs["extra"]
+            for call in info.call_args_list
+            if "extra" in call.kwargs
+        ]
+        event_types = [extra[str(ExtraFields.LOG_TYPE_NAME)] for extra in extras]
+        self.assertEqual(event_types.count(str(EventType.CHECKPOINT_BARRIER_START)), 1)
+        self.assertEqual(event_types.count(str(EventType.CHECKPOINT_BARRIER_END)), 1)
+        staging_metrics = [
+            extra["metric_name"]
+            for extra in extras
+            if (extra["metric_name"] or "").endswith(".execute.staging.latency_ms")
+        ]
+        self.assertEqual(len(staging_metrics), 1)
+
+    def test_commit_raises_when_staging_dir_vanished(self):
+        """A staging directory deleted under the save fails the commit, not silently."""
+        final_path = Path(self.temp_dir) / "checkpoint_0008000"
+        tmp_path = Path(self.temp_dir) / f"{DEFAULT_TEMP_DIR_PREFIX}checkpoint_0008000"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+        real_write_metadata = CheckpointWriter._write_metadata
+
+        def write_metadata_then_lose_staging(self_, dir_path, *args, **kwargs):
+            real_write_metadata(self_, dir_path, *args, **kwargs)
+            shutil.rmtree(tmp_path)
+
+        with mock.patch.object(
+            CheckpointWriter, "_write_metadata", write_metadata_then_lose_staging
+        ):
+            with self.assertRaises(FileNotFoundError):
+                writer.write(str(final_path), self._raw_checkpoint_info())
+        self.assertFalse(final_path.exists())
+
+    def test_empty_save_without_metadata_is_still_a_noop(self):
+        """A save that writes nothing and has no metadata commits nothing, quietly."""
+        final_path = Path(self.temp_dir) / "checkpoint_0008100"
+        writer = self._writer(_ConcurrencyProbe(1), barrier_config=_NoopBarrierConfig())
+
+        writer.write(str(final_path), CheckpointWriteInfo(checkpoint_items={}))
+
+        self.assertFalse(final_path.exists())
+
+    _NEW_FILES = ["first.bin", "metadata.bin", "second.bin"]
+
+    def _replace_paths(self, name: str) -> tuple[Path, Path]:
+        """final and staging paths of a checkpoint named ``name``."""
+        root = Path(self.temp_dir)
+        return root / name, root / f"{DEFAULT_TEMP_DIR_PREFIX}{name}"
+
+    @staticmethod
+    def _populate_old_checkpoint(path: Path) -> None:
+        path.mkdir()
+        (path / "old.bin").write_bytes(b"old")
+        (path / METADATA_FILE_NAME).write_bytes(b"old-metadata")
+
+    def _replacing_writer(self, **kwargs) -> CheckpointWriter:
+        return self._writer(
+            _ConcurrencyProbe(1),
+            barrier_config=_NoopBarrierConfig(),
+            replace_existing=True,
+            **kwargs,
+        )
+
+    def test_replace_existing_replaces_an_existing_final_dir(self):
+        """metadata.pkl goes first, so a partly deleted checkpoint never keeps
+        its completion marker."""
+        final_path, tmp_path = self._replace_paths("checkpoint_0009000")
+        self._populate_old_checkpoint(final_path)
+        writer = self._replacing_writer()
+        writer._storage = mock.Mock(wraps=writer._storage)
+
+        with mock.patch.object(checkpoint_writer_module.logger, "info") as info:
+            writer.write(str(final_path), self._raw_checkpoint_info())
+
+        self.assertEqual(sorted(p.name for p in final_path.iterdir()), self._NEW_FILES)
+        self.assertFalse(tmp_path.exists())
+        deletes = [
+            (call[0], Path(call.args[0]).name)
+            for call in writer._storage.mock_calls
+            if call[0] in ("delete", "rmdir")
+        ]
+        self.assertEqual(
+            deletes, [("delete", METADATA_FILE_NAME), ("rmdir", final_path.name)]
+        )
+        self.assertIn(
+            "train.checkpoint_write.execute.replace_existing.latency_ms",
+            {
+                call.kwargs["extra"].get("metric_name")
+                for call in info.call_args_list
+                if "extra" in call.kwargs
+            },
+        )
+
+    def test_replace_existing_recovers_a_destination_left_by_an_interrupted_delete(
+        self,
+    ):
+        """A destination an interrupted replace left half-deleted is replaced."""
+        final_path, _ = self._replace_paths("checkpoint_0009060")
+        final_path.mkdir()
+        (final_path / "old.bin").write_bytes(b"old")  # metadata already deleted
+
+        self._replacing_writer().write(str(final_path), self._raw_checkpoint_info())
+
+        self.assertEqual(sorted(p.name for p in final_path.iterdir()), self._NEW_FILES)
+
+    def test_replace_existing_refuses_a_final_path_that_is_not_a_directory(self):
+        """Neither a file nor a symlink is replaced, on either built-in storage.
+        Following a symlink would delete the metadata of the checkpoint it
+        points at."""
+        target = Path(self.temp_dir) / "another_checkpoint"
+        self._populate_old_checkpoint(target)
+        for storage_name, storage_config in (
+            ("local", None),
+            ("fsspec file", FsspecStorageConfig(protocol="file")),
+        ):
+            for kind, create in (
+                ("file", lambda path: path.write_bytes(b"not a checkpoint")),
+                ("symlink", lambda path: path.symlink_to(target)),
+            ):
+                with self.subTest(storage=storage_name, kind=kind):
+                    final_path, tmp_path = self._replace_paths(
+                        f"{kind}_{storage_name.replace(' ', '_')}"
+                    )
+                    create(final_path)
+
+                    with self.assertRaises(NotADirectoryError):
+                        self._replacing_writer(storage_config=storage_config).write(
+                            str(final_path), self._raw_checkpoint_info()
+                        )
+
+                    self.assertTrue(tmp_path.is_dir())
+                    if kind == "file":
+                        self.assertEqual(final_path.read_bytes(), b"not a checkpoint")
+                    else:
+                        self.assertTrue(final_path.is_symlink())
+        self.assertEqual(
+            sorted(p.name for p in target.iterdir()), [METADATA_FILE_NAME, "old.bin"]
+        )
+
+    def test_replace_existing_propagates_other_rename_errors(self):
+        final_path, _ = self._replace_paths("checkpoint_0009200")
+        self._populate_old_checkpoint(final_path)
+        writer = self._replacing_writer()
+
+        with mock.patch.object(
+            writer._storage, "rename", side_effect=PermissionError("denied")
+        ):
+            with self.assertRaises(PermissionError):
+                writer.write(str(final_path), self._raw_checkpoint_info())
+
+        self.assertTrue((final_path / "old.bin").exists())
+        self.assertTrue((final_path / METADATA_FILE_NAME).exists())
+
+    def test_replace_existing_replaces_on_fsspec_memory(self):
+        """On a prefix store, deleting the only file also removes the directory,
+        which the replace must tolerate."""
+        fs = fsspec.filesystem("memory")
+        for name, old_files in (
+            ("populated", ["old.bin", METADATA_FILE_NAME]),
+            ("metadata-only", [METADATA_FILE_NAME]),
+        ):
+            with self.subTest(name=name):
+                root = f"/replace-{name}-{os.getpid()}-{id(self)}"
+                final_path = f"{root}/run/step-1"
+                fs.pipe({f"{final_path}/{old}": b"old" for old in old_files})
+                try:
+                    self._replacing_writer(
+                        storage_config=FsspecStorageConfig(protocol="memory")
+                    ).write(final_path, self._raw_checkpoint_info())
+
+                    self.assertEqual(
+                        sorted(p.rsplit("/", 1)[1] for p in fs.find(final_path)),
+                        self._NEW_FILES,
+                    )
+                    self.assertFalse(
+                        fs.exists(f"{root}/run/{DEFAULT_TEMP_DIR_PREFIX}step-1")
+                    )
+                finally:
+                    fs.rm(root, recursive=True)
 
     def test_write_with_barrier_rejects_preexisting_final_dir(self):
         """Test that committing onto a non-empty final path fails loudly."""
@@ -563,8 +799,11 @@ class TestCheckpointWriter(TestCase):
             )
         )
         self.assertIsInstance(writer._barrier, _NoopBarrier)
+        writer._barrier = mock.Mock()
 
         writer.write(str(final_path), self._raw_checkpoint_info())
+
+        self.assertEqual(writer._barrier.execute_barrier.call_count, 1)
 
         self.assertEqual(storage_config.rename_calls, [])
         self.assertFalse(tmp_path.exists())
@@ -665,9 +904,11 @@ class TestCheckpointWriter(TestCase):
             CheckpointWriteInfo(checkpoint_items=items),
         )
 
+        # The staging barrier holds every rank until rank 0 has cleared any
+        # leftover staging dir.
         self.assertEqual(
             events,
-            ["pre_write", "pre_finalize", "barrier", "finalize"],
+            ["pre_write", "barrier", "pre_finalize", "barrier", "finalize"],
         )
         self.assertFalse(temporary_path.exists())
 

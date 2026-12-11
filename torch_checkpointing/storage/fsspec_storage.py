@@ -179,7 +179,10 @@ class FsspecStorage(Storage):
         """
         src, dst = str(src_path), str(dst_path)
         if self.exists(dst_path):
-            if not self.isdir(dst_path):
+            # info, unlike isdir, reports a symlink as one: the link occupies
+            # dst_path, whatever it points to.
+            info = self._fs.info(dst)
+            if info["type"] != "directory" or info.get("islink"):
                 raise _occupied_destination_error(src_path, dst_path, errno.ENOTDIR)
             if self.ls(dst_path):
                 raise _occupied_destination_error(src_path, dst_path, errno.ENOTEMPTY)

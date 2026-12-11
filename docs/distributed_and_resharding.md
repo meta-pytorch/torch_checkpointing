@@ -201,7 +201,9 @@ class CheckpointWriterConfig:
         default_factory=DefaultStoreBarrierConfig
     )
     file_write_max_threads: int = 1
+    temp_dir_prefix: str = DEFAULT_TEMP_DIR_PREFIX  # "tmp_"
     write_to_temp_dir: bool = True
+    replace_existing: bool = False
 ```
 
 `DefaultStoreBarrierConfig` is the default because it costs nothing to hold: it
@@ -213,23 +215,65 @@ commit too.
 By default, inside `CheckpointWriter.write()` the ordering is:
 
 1. Run `pre_write_callback` with the final destination; raising aborts the write.
-2. Write all shard files (and, on `role_rank == 0`, the metadata file) into a
+2. On `role_rank == 0`, remove a temporary directory left by an interrupted
+   save of the same path, then wait for every rank at the staging barrier so
+   none writes into it before it is cleared.
+3. Write all shard files (and, on `role_rank == 0`, the metadata file) into the
    temporary directory.
-3. Run `pre_finalize_callback` (see below).
-4. If a barrier is configured, `execute_barrier(...)` — wait for every rank to
-   finish writing.
-5. On `role_rank == 0`, atomically rename the temporary directory to the final
+4. Run `pre_finalize_callback` (see below).
+5. Wait for every rank at the write barrier, so every shard is written.
+6. On `role_rank == 0`, atomically rename the temporary directory to the final
    path.
-6. Run `finalize_callback`.
+7. Run `finalize_callback`.
+
+Both barriers use `checkpoint_write_barrier_timeout_sec`. After a barrier times
+out, build a new writer rather than reusing it: ranks that did and did not pass
+the barrier no longer agree on the barrier sequence.
 
 The temporary-directory-then-rename dance is what makes a checkpoint atomic:
-readers never observe a half-written directory.
+readers never observe a half-written directory, on storage that renames a
+directory in one step (see
+[Choosing storage for checkpoints](storage.md#choosing-storage-for-checkpoints)).
+
+Rank 0's cleanup in step 2 deletes the leftover directory file by file, so its
+time grows with the number of files in it, while the other ranks wait at the
+staging barrier.
+
+### Replacing an existing checkpoint
+
+By default, step 6 refuses a final path that already holds a checkpoint and
+raises `FileExistsError`. Set `replace_existing=True` (it requires
+`write_to_temp_dir=True`) to replace it instead. Role rank 0 then:
+
+1. deletes the existing checkpoint's `metadata.pkl`, so a partly deleted
+   checkpoint never looks complete;
+2. deletes the rest of the existing checkpoint;
+3. renames the temporary directory onto the final path.
+
+The old checkpoint is deleted only after every rank has written the new one, at
+the write barrier. A crash during the delete leaves a final path without
+`metadata.pkl`, which readers skip as incomplete and the next save of the path
+replaces; until then, neither checkpoint can be loaded from that path. The delete
+takes one call per object, so on remote storage that window grows with the
+number of files.
+
+A file or a symlink at the final path raises `NotADirectoryError`; a symlink is
+never followed into the directory it points at. Any rename error other than
+`FileExistsError` propagates without touching the final path.
+
+```python
+config = SyncCheckpointSaverConfig(
+    writer_config=CheckpointWriterConfig(replace_existing=True),
+)
+```
 
 ### Disabling the temporary directory
 
-`write_to_temp_dir` decides whether files are staged in a temporary directory and renamed in step 5. It defaults to
-`True`; set it to `False` and every rank writes directly to the final path. The
-barrier and callbacks still run as above.
+`write_to_temp_dir` decides whether files are staged in a temporary directory and renamed in step 6. It defaults to
+`True`; set it to `False` and every rank writes directly to the final path. Steps
+2 and 6 are then skipped: the write barrier in step 5, if a barrier is
+configured, is the only one before `finalize_callback`. Nothing is renamed, so a reader can see the checkpoint
+before every rank has finished writing.
 
 This is for a backend where renaming a directory is NOT an atomic operation.
 For example, AWS S3 does not support this: a directory rename requires copying
@@ -304,7 +348,7 @@ in `torch_checkpointing.checkpoint_writer` and contains `path`, the writer's
   It receives the final destination path; raising aborts that rank's write.
   Configure this hook on `CheckpointWriterArgs`.
 - **`pre_finalize_callback`** runs on every writing rank after all files are
-  written but before the barrier. Its path is the temporary directory when
+  written but before the write barrier. Its path is the temporary directory when
   `write_to_temp_dir=True`, otherwise the final directory.
 - **`finalize_callback`** runs on every writing rank after its barrier and
   rename step, with the final path. Only rank 0 performs the rename.

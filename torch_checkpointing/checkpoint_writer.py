@@ -12,6 +12,7 @@ determining checkpoint layout, configuring the writer, and defining hooks
 for custom actions during the checkpoint writing process.
 """
 
+import errno
 import json
 import logging
 import warnings
@@ -49,7 +50,7 @@ class CheckpointWriterConfig:
 
     Attributes:
         checkpoint_write_barrier_timeout_sec: Maximum time in seconds to wait for all ranks
-            to reach the checkpoint barrier before timing out. Default is 600 seconds.
+            at each of the writer's barriers before timing out. Default is 600 seconds.
         barrier_config: Complete configuration for the synchronization barrier that
             commits the write. Defaults to ``DefaultStoreBarrierConfig``, which
             coordinates on the store the process group already has and costs a
@@ -65,6 +66,17 @@ class CheckpointWriterConfig:
             directory and rename it onto the final path once every rank has finished.
             Defaults to True. If false, writer will write directly to the final path.
             Requires a barrier to be configured when True.
+        replace_existing: Whether a commit that finds a directory at the final
+            path, such as an earlier checkpoint, replaces it. Defaults to False,
+            where the commit raises ``FileExistsError``. When True, role rank 0
+            deletes that directory, ``metadata.pkl`` first so a partly deleted
+            checkpoint never looks complete, then renames the staging directory
+            onto the final path. A file or a symlink at the final path is
+            never replaced. The old checkpoint is deleted only after every
+            rank has written the new one, but a crash during the delete leaves
+            neither loadable at that path until it is saved again. Requires
+            ``write_to_temp_dir=True``; see ``docs/storage.md`` for which storage
+            renames atomically.
     """
 
     checkpoint_write_barrier_timeout_sec: int = 600
@@ -74,6 +86,7 @@ class CheckpointWriterConfig:
     file_write_max_threads: int = 1
     temp_dir_prefix: str = DEFAULT_TEMP_DIR_PREFIX
     write_to_temp_dir: bool = True
+    replace_existing: bool = False
 
     def __post_init__(self) -> None:
         if self.file_write_max_threads < 1:
@@ -86,6 +99,11 @@ class CheckpointWriterConfig:
         if self.write_to_temp_dir and not self.temp_dir_prefix:
             raise ValueError(
                 "temp_dir_prefix must be non-empty when writing to a temp dir"
+            )
+        if self.replace_existing and not self.write_to_temp_dir:
+            raise ValueError(
+                "replace_existing=True requires write_to_temp_dir=True: the final "
+                "path is replaced by renaming the staging directory onto it."
             )
 
 
@@ -204,7 +222,6 @@ class CheckpointWriter:
         Returns:
             Optional[Future[None]]: A future for tracking the write operation, if applicable.
         """
-        event_logger = EventLogger()
         logger.debug(
             f"Writing checkpoint to {path} for rank {self._args.rank_info.global_rank}"
         )
@@ -212,15 +229,49 @@ class CheckpointWriter:
         if self._args.pre_write_callback is not None:
             self._args.pre_write_callback(
                 CallbackArgs(
-                    path=str(path), storage=self._storage, event_logger=event_logger
+                    path=str(path), storage=self._storage, event_logger=EventLogger()
                 )
             )
 
         final_path = Path(path)
         if self._args.config.write_to_temp_dir:
             tmp_dir_path = _temp_dir_path(final_path, self._args.config.temp_dir_prefix)
+            # Times rank 0's cleanup and every rank's wait at the staging
+            # barrier. Logged as a metric only, so CHECKPOINT_BARRIER_START/END
+            # still pair once per save, around the write barrier.
+            staging_event_logger = EventLogger()
+            if self._args.rank_info.role_rank == 0 and self._storage.isdir(
+                tmp_dir_path
+            ):
+                logger.warning(
+                    "Removing leftover staging directory %s before writing.",
+                    tmp_dir_path,
+                )
+                self._storage.rmdir(tmp_dir_path)
+            # Every rank waits here even when rank 0 found nothing: other ranks
+            # cannot know whether a leftover existed, and must not write into
+            # tmp_dir_path until rank 0 has cleared it.
+            # CheckpointWriterConfig.__post_init__ only stages with a barrier.
+            assert self._barrier is not None
+            logger.info(
+                f"Waiting for all ranks at staging barrier with timeout {self._args.config.checkpoint_write_barrier_timeout_sec}s",
+            )
+            self._barrier.execute_barrier(
+                self._args.config.checkpoint_write_barrier_timeout_sec,
+            )
+            logger.info(
+                "All ranks passed staging barrier",
+                extra=staging_event_logger(
+                    EventType.LOG_METRIC,
+                    metric_name=f"{self._metric_prefix}.execute.staging.latency_ms",
+                ),
+            )
         else:
             tmp_dir_path = final_path
+
+        # Started after the staging barrier, so the filesystem metrics below
+        # time this rank's writes rather than its wait for the slowest rank.
+        event_logger = EventLogger()
 
         state_dict = checkpoint_info.state_dict
         save_items: list[tuple[str, LayoutInfo, Path]] = []
@@ -307,21 +358,27 @@ class CheckpointWriter:
             logger.info("No barrier configured, skipping synchronization")
 
         # rename back to original path for atomicity. It's important this is done
-        # immediately after the barrier to ensure all ranks have finished writing
-        if (
-            self._args.config.write_to_temp_dir
-            and self._storage.exists(tmp_dir_path)
-            and self._args.rank_info.role_rank == 0
-        ):
-            logger.info("Moving checkpoint to final directory")
-            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
-            logger.info(
-                "Finished moving checkpoint to final directory",
-                extra=event_logger(
-                    EventType.LOG_METRIC,
-                    metric_name=f"{self._metric_prefix}.execute.rename.latency_ms",
-                ),
+        # immediately after the barrier to ensure all ranks have finished writing.
+        # Only role rank 0 commits, so other ranks make no storage call here.
+        # When rank 0 itself wrote into the staging directory it must still be
+        # there, so rename without probing: if something deleted it, the rename
+        # raises instead of the save reporting success with nothing committed.
+        # Only a save in which rank 0 wrote nothing probes first, so an empty
+        # save stays a quiet no-op.
+        if self._args.config.write_to_temp_dir and self._args.rank_info.role_rank == 0:
+            wrote_to_tmp = bool(save_items) or bool(
+                checkpoint_info.serialized_distributed_metadata
             )
+            if wrote_to_tmp or self._storage.exists(tmp_dir_path):
+                logger.info("Moving checkpoint to final directory")
+                self._commit(tmp_dir_path, final_path)
+                logger.info(
+                    "Finished moving checkpoint to final directory",
+                    extra=event_logger(
+                        EventType.LOG_METRIC,
+                        metric_name=f"{self._metric_prefix}.execute.rename.latency_ms",
+                    ),
+                )
 
         # Execute finalize callback if available
         if self._args.finalize_callback is not None:
@@ -339,6 +396,48 @@ class CheckpointWriter:
         )
 
         return None
+
+    def _commit(self, tmp_dir_path: Path, final_path: Path) -> None:
+        """Rename the staging directory onto ``final_path`` (role rank 0 only).
+
+        With ``replace_existing``, a ``final_path`` the rename refuses as
+        occupied is deleted, ``metadata.pkl`` first, and the rename retried.
+        """
+        try:
+            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+        except FileExistsError as error:
+            if not self._args.config.replace_existing:
+                raise
+            # ENOTDIR: the rename found something other than a directory, such
+            # as a symlink, which isdir would follow into another checkpoint.
+            if error.errno == errno.ENOTDIR or not self._storage.isdir(final_path):
+                raise NotADirectoryError(
+                    errno.ENOTDIR,
+                    "replace_existing only replaces a checkpoint directory",
+                    str(final_path),
+                ) from error
+            replace_event_logger = EventLogger()
+            logger.warning("Replacing existing checkpoint at %s", final_path)
+            # The marker goes first: a delete cut short then leaves a directory
+            # readers skip as incomplete, never a marker over missing files.
+            try:
+                self._storage.delete(final_path / METADATA_FILE_NAME)
+            except FileNotFoundError:
+                pass  # Already deleted by an interrupted replace.
+            try:
+                self._storage.rmdir(final_path)
+            except FileNotFoundError:
+                # On a store whose directories are key prefixes, deleting the
+                # last file already removed the directory.
+                pass
+            self._storage.rename(tmp_dir_path, final_path, is_directory=True)
+            logger.info(
+                "Replaced existing checkpoint",
+                extra=replace_event_logger(
+                    EventType.LOG_METRIC,
+                    metric_name=f"{self._metric_prefix}.execute.replace_existing.latency_ms",
+                ),
+            )
 
     def _write_keys(
         self,

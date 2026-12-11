@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import array
+import contextlib
 import errno
 import io
 import logging
@@ -254,7 +255,7 @@ class TestStorage(TestCase):
         src = self._populated_dir("src")
         dst = self._populated_dir("dst", file_name="existing.bin")
 
-        with pytest.raises(OSError):
+        with pytest.raises(FileExistsError):
             self.storage.rename(src, dst, is_directory=True)
 
         # Neither side is touched: no nesting under dst, no merge, no deletion.
@@ -267,10 +268,31 @@ class TestStorage(TestCase):
         dst = Path(self.temp_dir) / "dst"
         dst.write_bytes(b"not a directory")
 
-        with pytest.raises(OSError):
+        with pytest.raises(FileExistsError) as error:
             self.storage.rename(src, dst, is_directory=True)
 
+        self.assertEqual(error.value.errno, errno.ENOTDIR)
         self.assertEqual(dst.read_bytes(), b"not a directory")
+
+    def test_rename_directory_rejects_symlink_destination(self):
+        """A symlink is refused like a file, never followed into its target,
+        also by the copy-based fallback."""
+        src = self._populated_dir("src")
+        target = self._populated_dir("target", file_name="keep.bin")
+        dst = Path(self.temp_dir) / "dst"
+        dst.symlink_to(target)
+
+        for name, renames in (
+            ("same filesystem", contextlib.nullcontext),
+            ("across filesystems", _renames_across_filesystems),
+        ):
+            with self.subTest(name), renames():
+                with pytest.raises(FileExistsError) as error:
+                    self.storage.rename(src, dst, is_directory=True)
+                self.assertEqual(error.value.errno, errno.ENOTDIR)
+
+        self.assertTrue(dst.is_symlink())
+        self.assertEqual(os.listdir(target), ["keep.bin"])
 
     def test_rename_directory_across_filesystems_rejects_populated_destination(
         self,
@@ -280,7 +302,7 @@ class TestStorage(TestCase):
         dst = self._populated_dir("dst", file_name="existing.bin")
 
         with _renames_across_filesystems():
-            with pytest.raises(OSError):
+            with pytest.raises(FileExistsError):
                 self.storage.rename(src, dst, is_directory=True)
 
         self.assertEqual(os.listdir(src), ["payload.bin"])
@@ -307,7 +329,7 @@ class TestStorage(TestCase):
         dst = Path(self.temp_dir) / "dst"
         os.makedirs(dst)
 
-        with pytest.raises(OSError):
+        with pytest.raises(FileExistsError):
             self.storage.rename(src, dst)
 
         self.assertEqual(os.listdir(dst), [])
