@@ -7,7 +7,6 @@
 # Owner(s): ["oncall: pytorch_checkpointing"]
 
 import concurrent.futures
-import inspect
 import io
 import json
 import logging
@@ -24,10 +23,15 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch_checkpointing.barriers as barriers_module
 import torch_checkpointing.hf.consolidation as consolidation_module
 from safetensors.torch import (
     load_file as safetensors_load_file,
     save_file as safetensors_save_file,
+)
+from torch_checkpointing.barriers import (
+    _NullStoreConnectionInfo,
+    DefaultStoreBarrierConfig,
 )
 from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
@@ -344,7 +348,6 @@ def _distributed_default_mapping_worker(
     checkpoint_path: str,
     port: int,
     backend: str = "gloo",
-    new_group_calls_dir: str | None = None,
     create_group_afterwards: bool = False,
 ) -> None:
     dist.init_process_group(
@@ -386,39 +389,24 @@ def _distributed_default_mapping_worker(
             barrier_calls += 1
             return original_barrier(*args, **kwargs)
 
-        original_new_group = dist.new_group
-        new_group_signature = inspect.signature(original_new_group)
-        new_group_calls: list[dict[str, object]] = []
-
-        def recorded_new_group(*args, **kwargs):
-            arguments = new_group_signature.bind(*args, **kwargs)
-            arguments.apply_defaults()
-            new_group_calls.append(
-                {
-                    "ranks": list(arguments.arguments["ranks"]),
-                    "use_local_synchronization": arguments.arguments[
-                        "use_local_synchronization"
-                    ],
-                }
-            )
-            return original_new_group(*args, **kwargs)
-
         with (
             mock.patch("torch.distributed.barrier", side_effect=counted_barrier),
-            mock.patch("torch.distributed.new_group", side_effect=recorded_new_group),
+            mock.patch(
+                "torch.distributed.new_group",
+                side_effect=AssertionError(
+                    "consolidation must not create a process group"
+                ),
+            ),
         ):
             consolidate_hf_safetensors_checkpoint(
                 checkpoint_path,
                 item_key="model",
             )
-        assert barrier_calls == (3 if rank < 2 else 0)
+        assert barrier_calls == 0
         # A rank that owns no output file returns while the owners still work.
-        # If the owners are stuck creating their group, this collective times
-        # out and fails the test, where the owners alone would hang it.
+        # If the owners are stuck, this collective times out and fails the test,
+        # where the owners alone would hang it.
         dist.barrier()
-        if new_group_calls_dir is not None:
-            calls_path = Path(new_group_calls_dir) / f"rank_{rank}.json"
-            calls_path.write_text(json.dumps(new_group_calls))
         if create_group_afterwards:
             # What a later export or a device mesh does next. The group forms
             # only if every rank, including those that own no output file, left
@@ -427,6 +415,186 @@ def _distributed_default_mapping_worker(
             assert isinstance(later_group, dist.ProcessGroup)
             dist.barrier(group=later_group)
             dist.destroy_process_group(later_group)
+    finally:
+        dist.destroy_process_group()
+
+
+def _setup_sharded_checkpoint(
+    rank: int,
+    checkpoint_dir: Path,
+    tensor_names: tuple[str, ...],
+) -> None:
+    full_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    if rank < 2:
+        rank_slice = slice(0, 2) if rank == 0 else slice(2, 4)
+        safetensors_save_file(
+            {
+                name: (full_weight + offset * 100)[rank_slice].contiguous()
+                for offset, name in enumerate(tensor_names)
+            },
+            checkpoint_dir / f"model_{rank}.safetensors",
+        )
+    if rank == 0:
+        _write_metadata(
+            checkpoint_dir,
+            nested_paths=tuple((name,) for name in tensor_names),
+        )
+    dist.barrier()
+
+
+def _changing_owners_worker(
+    rank: int,
+    world_size: int,
+    checkpoint_path: str,
+    output_dir_1: str,
+    output_dir_2: str,
+    port: int,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        _setup_sharded_checkpoint(
+            rank, Path(checkpoint_path), ("weight", "other", "third")
+        )
+        consolidate_hf_safetensors_checkpoint(
+            checkpoint_path,
+            output_dir=output_dir_1,
+            fqn_to_index_mapping={"weight": 1, "other": 2, "third": 2},
+            item_key="model",
+            barrier_timeout_secs=30,
+        )
+        consolidate_hf_safetensors_checkpoint(
+            checkpoint_path,
+            output_dir=output_dir_2,
+            fqn_to_index_mapping={"weight": 1, "other": 2, "third": 3},
+            item_key="model",
+            barrier_timeout_secs=30,
+        )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _slow_owner_worker(
+    rank: int,
+    world_size: int,
+    checkpoint_path: str,
+    output_dir: str,
+    durations_path: str,
+    port: int,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        _setup_sharded_checkpoint(rank, Path(checkpoint_path), ("weight", "other"))
+        original_write = consolidation_module._write_assigned_output_files
+
+        def slow_write(*args, **kwargs):
+            if rank == 1:
+                time.sleep(2.0)
+            return original_write(*args, **kwargs)
+
+        durations: list[float] = []
+        with mock.patch.object(
+            consolidation_module,
+            "_write_assigned_output_files",
+            side_effect=slow_write,
+        ):
+            for _ in range(2):
+                start = time.monotonic()
+                consolidate_hf_safetensors_checkpoint(
+                    checkpoint_path,
+                    output_dir=output_dir,
+                    item_key="model",
+                )
+                durations.append(time.monotonic() - start)
+        if rank == 0:
+            Path(durations_path).write_text(json.dumps(durations))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _shared_generation_worker(
+    rank: int,
+    world_size: int,
+    checkpoint_path: str,
+    port: int,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        _setup_sharded_checkpoint(rank, Path(checkpoint_path), ("weight", "other"))
+        g0 = DefaultStoreBarrierConfig().generation
+        consolidate_hf_safetensors_checkpoint(
+            checkpoint_path,
+            item_key="model",
+        )
+        g1 = DefaultStoreBarrierConfig().generation
+        assert int(g1.split(".")[1]) == int(g0.split(".")[1]) + 1
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _owner_failure_timeout_worker(
+    rank: int,
+    world_size: int,
+    checkpoint_path: str,
+    outcomes_dir: str,
+    port: int,
+) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        _setup_sharded_checkpoint(rank, Path(checkpoint_path), ("weight", "other"))
+        original_write = consolidation_module._write_assigned_output_files
+
+        def failing_write(*args, **kwargs):
+            if rank == 1:
+                raise RuntimeError("write failed")
+            return original_write(*args, **kwargs)
+
+        outcome: dict[str, object] = {"status": "ok"}
+        try:
+            with mock.patch.object(
+                consolidation_module,
+                "_write_assigned_output_files",
+                side_effect=failing_write,
+            ):
+                consolidate_hf_safetensors_checkpoint(
+                    checkpoint_path,
+                    item_key="model",
+                    barrier_timeout_secs=3,
+                )
+        except BaseException as exc:
+            outcome = {
+                "status": "error",
+                "error_type": type(exc).__name__,
+                "is_dist_store_error": isinstance(exc, dist.DistStoreError),
+                "message": str(exc),
+            }
+        (Path(outcomes_dir) / f"rank_{rank}.json").write_text(json.dumps(outcome))
     finally:
         dist.destroy_process_group()
 
@@ -1451,54 +1619,6 @@ def test_consolidate_hf_safetensors_rejects_item_without_source_files(
         consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path))
 
 
-def test_consolidate_hf_safetensors_destroys_created_group_if_planning_fails(
-    tmp_path: Path,
-) -> None:
-    checkpoint_path = tmp_path / "checkpoint"
-    checkpoint_path.mkdir()
-    full_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
-    full_other = full_weight + 100
-    for rank, rank_slice in enumerate((slice(0, 2), slice(2, 4))):
-        safetensors_save_file(
-            {
-                "weight": full_weight[rank_slice].contiguous(),
-                "other": full_other[rank_slice].contiguous(),
-            },
-            checkpoint_path / f"model_{rank}.safetensors",
-        )
-    _write_metadata(
-        checkpoint_path,
-        nested_paths=(("weight",), ("other",)),
-    )
-    consolidation_group = mock.sentinel.consolidation_group
-
-    with (
-        mock.patch.object(dist, "is_available", return_value=True),
-        mock.patch.object(dist, "is_initialized", return_value=True),
-        mock.patch.object(dist, "get_rank", return_value=0),
-        mock.patch.object(dist, "get_world_size", return_value=2),
-        mock.patch.object(
-            consolidation_module,
-            "_create_consolidation_process_group",
-            return_value=(True, consolidation_group, True),
-        ),
-        mock.patch.object(
-            consolidation_module,
-            "_validate_input_output_paths_are_disjoint",
-            side_effect=ValueError("planning failed"),
-        ),
-        mock.patch.object(dist, "destroy_process_group") as destroy_process_group,
-        pytest.raises(ValueError, match="planning failed"),
-    ):
-        consolidate_hf_safetensors_checkpoint(
-            os.fspath(checkpoint_path),
-            fqn_to_index_mapping={"weight": 1, "other": 2},
-            item_key="model",
-        )
-
-    destroy_process_group.assert_called_once_with(consolidation_group)
-
-
 def test_consolidate_hf_safetensors_uses_rank_zero_for_single_output_file(
     tmp_path: Path,
 ) -> None:
@@ -1534,19 +1654,7 @@ def test_consolidate_hf_safetensors_creates_output_dir_once(
     )
 
 
-def test_consolidate_hf_safetensors_balances_default_mapping_across_ranks(
-    tmp_path: Path,
-) -> None:
-    checkpoint_path = tmp_path / "checkpoint"
-    checkpoint_path.mkdir()
-
-    mp.spawn(
-        _distributed_default_mapping_worker,
-        args=(3, os.fspath(checkpoint_path), _get_free_port()),
-        nprocs=3,
-        join=True,
-    )
-
+def _assert_default_mapping_outputs(checkpoint_path: Path) -> None:
     first_shard = safetensors_load_file(
         checkpoint_path / "model-00001-of-00002.safetensors"
     )
@@ -1574,36 +1682,226 @@ def test_consolidate_hf_safetensors_balances_default_mapping_across_ranks(
     }
 
 
-def test_consolidate_hf_safetensors_creates_owner_group_on_every_rank(
+def test_consolidate_hf_safetensors_balances_default_mapping_across_ranks(
     tmp_path: Path,
 ) -> None:
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
-    new_group_calls_dir = tmp_path / "new_group_calls"
-    new_group_calls_dir.mkdir()
 
     mp.spawn(
         _distributed_default_mapping_worker,
+        args=(3, os.fspath(checkpoint_path), _get_free_port()),
+        nprocs=3,
+        join=True,
+    )
+
+    _assert_default_mapping_outputs(checkpoint_path)
+
+
+def test_consolidate_hf_safetensors_never_creates_a_process_group(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+
+    mp.spawn(
+        _distributed_default_mapping_worker,
+        args=(3, os.fspath(checkpoint_path), _get_free_port()),
+        nprocs=3,
+        join=True,
+    )
+
+    _assert_default_mapping_outputs(checkpoint_path)
+
+
+def test_consolidate_hf_safetensors_keeps_ranks_in_step_when_owners_change(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    output_dir_1 = tmp_path / "out_1"
+    output_dir_2 = tmp_path / "out_2"
+
+    mp.spawn(
+        _changing_owners_worker,
         args=(
             3,
             os.fspath(checkpoint_path),
+            os.fspath(output_dir_1),
+            os.fspath(output_dir_2),
             _get_free_port(),
-            "gloo",
-            os.fspath(new_group_calls_dir),
         ),
         nprocs=3,
         join=True,
     )
 
-    # Every rank of the default group has to enter new_group, including rank 2,
-    # which owns no output file: NCCL builds the subgroup with a collective over
-    # the default group. Local synchronization makes torch skip that collective
-    # on the ranks left out of the new group.
-    owner_group = {"ranks": [0, 1], "use_local_synchronization": False}
-    assert {
-        rank: json.loads((new_group_calls_dir / f"rank_{rank}.json").read_text())
-        for rank in range(3)
-    } == {0: [owner_group], 1: [owner_group], 2: [owner_group]}
+    assert sorted(path.name for path in output_dir_1.glob("model-*")) == [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ]
+    assert (output_dir_1 / "model.safetensors.index.json").exists()
+    assert sorted(path.name for path in output_dir_2.glob("model-*")) == [
+        "model-00001-of-00003.safetensors",
+        "model-00002-of-00003.safetensors",
+        "model-00003-of-00003.safetensors",
+    ]
+    assert (output_dir_2 / "model.safetensors.index.json").exists()
+
+
+def test_consolidate_hf_safetensors_waits_for_a_slow_owner_on_every_call(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    output_dir = tmp_path / "consolidated"
+    durations_path = tmp_path / "durations.json"
+
+    mp.spawn(
+        _slow_owner_worker,
+        args=(
+            2,
+            os.fspath(checkpoint_path),
+            os.fspath(output_dir),
+            os.fspath(durations_path),
+            _get_free_port(),
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+    durations = json.loads(durations_path.read_text())
+    assert len(durations) == 2
+    assert all(duration >= 2.0 for duration in durations), durations
+
+
+def test_consolidate_hf_safetensors_leaves_the_shared_barrier_generation_alone(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+
+    mp.spawn(
+        _shared_generation_worker,
+        args=(3, os.fspath(checkpoint_path), _get_free_port()),
+        nprocs=3,
+        join=True,
+    )
+
+
+def test_consolidate_hf_safetensors_passes_its_timeout_to_every_barrier(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    full_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    safetensors_save_file(
+        {"weight": full_weight[:2].contiguous()},
+        checkpoint_path / "model_0.safetensors",
+    )
+    safetensors_save_file(
+        {"weight": full_weight[2:].contiguous()},
+        checkpoint_path / "model_1.safetensors",
+    )
+    _write_metadata(checkpoint_path)
+
+    barrier_mock = mock.MagicMock()
+    with mock.patch.object(
+        consolidation_module,
+        "_create_consolidation_barrier",
+        return_value=(True, barrier_mock),
+    ):
+        consolidate_hf_safetensors_checkpoint(
+            os.fspath(checkpoint_path),
+            fqn_to_index_mapping={"weight": 1},
+            item_key="model",
+            barrier_timeout_secs=17,
+        )
+
+    assert (
+        barrier_mock.execute_barrier.call_args_list == [mock.call(timeout_secs=17)] * 3
+    )
+
+
+def test_create_consolidation_barrier_rejects_a_store_other_ranks_cannot_reach() -> (
+    None
+):
+    with (
+        mock.patch.object(
+            barriers_module,
+            "_default_store_connection_info",
+            return_value=_NullStoreConnectionInfo(desc="HashStore"),
+        ),
+        pytest.raises(ValueError, match="unusable as a distributed barrier"),
+    ):
+        consolidation_module._create_consolidation_barrier(0, 2, [0, 1], True)
+
+
+def test_consolidate_hf_safetensors_times_out_when_an_owner_fails(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    outcomes_dir = tmp_path / "outcomes"
+    outcomes_dir.mkdir()
+
+    mp.spawn(
+        _owner_failure_timeout_worker,
+        args=(
+            2,
+            os.fspath(checkpoint_path),
+            os.fspath(outcomes_dir),
+            _get_free_port(),
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+    rank_0 = json.loads((outcomes_dir / "rank_0.json").read_text())
+    rank_1 = json.loads((outcomes_dir / "rank_1.json").read_text())
+    assert rank_0["status"] == "error"
+    assert rank_0["is_dist_store_error"] is True
+    assert rank_1["status"] == "error"
+    assert rank_1["error_type"] == "RuntimeError"
+    assert "write failed" in rank_1["message"]
+
+
+def test_single_owner_consolidation_draws_no_barrier_generation(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    full_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    full_other = full_weight + 100
+    for rank, rank_slice in enumerate((slice(0, 2), slice(2, 4))):
+        safetensors_save_file(
+            {
+                "weight": full_weight[rank_slice].contiguous(),
+                "other": full_other[rank_slice].contiguous(),
+            },
+            checkpoint_path / f"model_{rank}.safetensors",
+        )
+    _write_metadata(
+        checkpoint_path,
+        nested_paths=(("weight",), ("other",)),
+    )
+
+    with (
+        mock.patch.object(dist, "is_available", return_value=True),
+        mock.patch.object(dist, "is_initialized", return_value=True),
+        mock.patch.object(dist, "get_rank", return_value=0),
+        mock.patch.object(dist, "get_world_size", return_value=2),
+        mock.patch.object(
+            consolidation_module,
+            "_next_barrier_generation",
+        ) as next_barrier_generation,
+    ):
+        consolidate_hf_safetensors_checkpoint(
+            os.fspath(checkpoint_path),
+            fqn_to_index_mapping={"weight": 1, "other": 1},
+            item_key="model",
+        )
+
+    next_barrier_generation.assert_not_called()
 
 
 def test_consolidate_hf_safetensors_leaves_group_creation_in_step_across_ranks(
@@ -1614,7 +1912,7 @@ def test_consolidate_hf_safetensors_leaves_group_creation_in_step_across_ranks(
 
     mp.spawn(
         _distributed_default_mapping_worker,
-        args=(3, os.fspath(checkpoint_path), _get_free_port(), "gloo", None, True),
+        args=(3, os.fspath(checkpoint_path), _get_free_port(), "gloo", True),
         nprocs=3,
         join=True,
     )
