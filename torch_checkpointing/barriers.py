@@ -21,7 +21,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Generator
+from typing import Any, Generator, Iterator
 
 import torch.distributed as dist
 import torch.distributed.elastic.utils.store as store_util
@@ -378,7 +378,7 @@ class DefaultStoreBarrier(Barrier):
 _barrier_sequence = itertools.count()
 
 
-def _next_barrier_generation() -> str:
+def _next_barrier_generation(sequence: Iterator[int] | None = None) -> str:
     """A namespace token that no barrier built before this one shares.
 
     Two things can hand a new barrier a store that still holds an older barrier's
@@ -392,9 +392,13 @@ def _next_barrier_generation() -> str:
       is per-worker-generation and identical across ranks, which is what the store
       itself no longer provides -- ``_create_c10d_store`` hands the shared store to
       a restarted worker unprefixed.
+
+    Pass a dedicated ``sequence`` when a caller needs its own counter so unrelated
+    barrier allocations on the process-wide sequence cannot push ranks out of step.
     """
     restart_count = os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")
-    return f"{restart_count}.{next(_barrier_sequence)}"
+    source = _barrier_sequence if sequence is None else sequence
+    return f"{restart_count}.{next(source)}"
 
 
 class _StoreConnectionInfo(abc.ABC):
