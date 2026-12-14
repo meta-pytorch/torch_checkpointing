@@ -354,8 +354,8 @@ def _distributed_default_mapping_worker(
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
-        # A training job binds each rank to its device. NCCL then builds
-        # subgroups by splitting the default group's communicator.
+        # A training job binds each rank to its own CUDA device for NCCL
+        # collectives (such as the post-consolidation barrier below).
         device_id=torch.device("cuda", rank) if backend == "nccl" else None,
         # Bounds the barrier that follows consolidation below.
         timeout=timedelta(seconds=60),
@@ -1469,6 +1469,8 @@ def _assert_default_mapping_outputs(checkpoint_path: Path) -> None:
 def test_consolidate_hf_safetensors_balances_default_mapping_across_ranks(
     tmp_path: Path,
 ) -> None:
+    # Subset-of-ranks case (3 ranks, 2 files; rank 2 owns nothing); the worker
+    # forbids dist.new_group and device barriers.
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
 
@@ -1485,13 +1487,15 @@ def test_consolidate_hf_safetensors_balances_default_mapping_across_ranks(
 def test_consolidate_hf_safetensors_never_creates_a_process_group(
     tmp_path: Path,
 ) -> None:
+    # All-owners case (2 ranks, 2 files; every rank owns a file); the worker
+    # forbids dist.new_group and device barriers.
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
 
     mp.spawn(
         _distributed_default_mapping_worker,
-        args=(3, os.fspath(checkpoint_path), _get_free_port()),
-        nprocs=3,
+        args=(2, os.fspath(checkpoint_path), _get_free_port()),
+        nprocs=2,
         join=True,
     )
 
