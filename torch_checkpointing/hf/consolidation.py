@@ -11,6 +11,7 @@ Utilities for checkpoint consolidation.
 from __future__ import annotations
 
 import concurrent.futures
+import itertools
 import json
 import logging
 import math
@@ -44,6 +45,11 @@ from torch.distributed.checkpoint._hf_utils import (
     SHAPE_KEY,
 )
 
+from ..barriers import (
+    _next_barrier_generation,
+    Barrier,
+    DefaultStoreBarrierConfig,
+)
 from ..checkpoint_layout import LayoutInfo, SafetensorsSerialization
 from ..default_resharder import compute_local_shard_info
 from ..distributed_metadata import (
@@ -59,7 +65,7 @@ from ..safetensors_metadata import SafetensorsFileMetadata
 from ..storage.base_storage import ReadArgs, Storage, StorageConfig
 from ..storage.filesystem import LocalFileSystemStorageConfig
 from ..tensor_chunk import TensorChunk
-from ..types import NestedPath
+from ..types import NestedPath, RankInfo
 from .metadata import HF_SAFETENSORS_INDEX_FILE_TEMPLATE
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -83,6 +89,8 @@ _READER_MEMORY_BUDGET_BYTES = int(
     os.environ.get("HF_CONSOLIDATION_MEMORY_BUDGET_BYTES", 8 * 1024 * 1024 * 1024)
 )
 _HF_CONSOLIDATION_METRIC_PREFIX = "train.checkpoint_write.execute.hf_consolidation"
+_CONSOLIDATION_BARRIER_KEY_PREFIX = "torch_checkpointing_hf_consolidation"
+_consolidation_barrier_sequence = itertools.count()
 _Item = TypeVar("_Item", str, int)
 _ConsolidatableShardingMetadata = (
     DTensorShardingMetadata | UnannotatedTensorShardingMetadata
@@ -214,6 +222,7 @@ def consolidate_hf_safetensors_checkpoint(
     fqn_to_index_mapping: dict[str, int] | None = None,
     item_key: str = "model",
     storage_config: StorageConfig | None = None,
+    barrier_timeout_secs: int = 1800,
 ) -> None:
     """
     Consolidate a torch_checkpointing safetensors checkpoint into HF shards.
@@ -229,9 +238,11 @@ def consolidate_hf_safetensors_checkpoint(
     ``item_key``. Output files assigned to the same
     rank are processed sequentially while their tensors are read concurrently.
 
-    In a distributed job, call this on every rank of the default process group.
-    Output files are spread across the ranks, and the ranks that own none still
-    take part in creating the owners' process group.
+    In a distributed job, every rank of the default process group must call this
+    function so that ranks stay in step across consolidations even when some
+    ranks own no output files. Owners synchronize through the default process
+    group's store, which must be a ``TCPStore`` or ``FileStore``, and
+    ``barrier_timeout_secs`` bounds each wait.
     """
     event_logger = EventLogger()
     storage = (
@@ -294,11 +305,7 @@ def consolidate_hf_safetensors_checkpoint(
         output_files=len(output_file_sizes_by_index),
         world_size=world_size,
     )
-    (
-        participates,
-        consolidation_process_group,
-        created_consolidation_process_group,
-    ) = _create_consolidation_process_group(
+    participates, barrier = _create_consolidation_barrier(
         rank,
         world_size,
         output_index_owners.values(),
@@ -306,135 +313,122 @@ def consolidate_hf_safetensors_checkpoint(
     )
     _log_phase(
         event_logger,
-        "create_process_group",
+        "create_barrier",
         rank=rank,
         participates=participates,
     )
     if not participates:
         return
 
-    try:
-        assigned_indices = {
-            index for index, owner in output_index_owners.items() if owner == rank
-        }
-        assigned_fqn_to_index_mapping = {
-            fqn: index
-            for fqn, index in fqn_to_index_mapping.items()
-            if index in assigned_indices
-        }
-        # Only the assigned tensors are resolved, so only their source files are
-        # opened. Reading every rank's header here would scale with the whole
-        # checkpoint rather than with this rank's share of it.
-        assigned_fqns = set(assigned_fqn_to_index_mapping)
-        file_metadata_by_rank = _read_safetensors_file_metadata_by_rank(
-            input_checkpoint_dir,
-            {
-                source_rank: item_metadata.rank_to_layout_info[source_rank]
-                for source_rank in _source_ranks_for_fqns(
-                    item_metadata.nested_path_to_metadata,
-                    assigned_fqns,
-                )
-            },
-            storage,
-        )
-        _log_phase(
-            event_logger,
-            "read_source_headers",
-            rank=rank,
-            source_files=len(file_metadata_by_rank),
-        )
-        _validate_header_fqns_are_known(
-            file_metadata_by_rank.values(),
-            fqn_to_num_bytes.keys(),
-        )
-        _validate_input_output_paths_are_disjoint(
-            input_file_paths=(
-                file_metadata.file_path
-                for file_metadata in file_metadata_by_rank.values()
-            ),
-            output_file_paths=output_file_by_index.values(),
-        )
-        fqn_to_tensor_chunks = _build_fqn_to_tensor_chunks(
-            nested_path_to_metadata={
-                nested_path: groups
-                for nested_path, groups in (
-                    item_metadata.nested_path_to_metadata.items()
-                )
-                if get_fqn_from_nested_path(nested_path) in assigned_fqns
-            },
-            rank_to_layout_info=item_metadata.rank_to_layout_info,
-            file_metadata_by_rank=file_metadata_by_rank,
-        )
-        tensor_chunks_by_index: dict[
-            int,
-            dict[str, list[_SerializedTensor]],
-        ] = {}
-        for fqn, index in assigned_fqn_to_index_mapping.items():
-            tensor_chunks_by_index.setdefault(index, {})[fqn] = fqn_to_tensor_chunks[
-                fqn
-            ]
-        logger.info(
-            "Rank %s/%s assigned HF safetensors consolidation output_files=%s/%s "
-            "fqns=%s/%s bytes=%s/%s indices=%s",
-            rank,
-            world_size,
-            len(tensor_chunks_by_index),
-            len(output_file_by_index),
-            len(assigned_fqn_to_index_mapping),
-            len(fqn_to_index_mapping),
-            sum(fqn_to_num_bytes[fqn] for fqn in assigned_fqn_to_index_mapping),
-            sum(fqn_to_num_bytes.values()),
-            sorted(assigned_indices),
-        )
-        _log_phase(
-            event_logger,
-            "assign_work",
+    assigned_indices = {
+        index for index, owner in output_index_owners.items() if owner == rank
+    }
+    assigned_fqn_to_index_mapping = {
+        fqn: index
+        for fqn, index in fqn_to_index_mapping.items()
+        if index in assigned_indices
+    }
+    # Only the assigned tensors are resolved, so only their source files are
+    # opened. Reading every rank's header here would scale with the whole
+    # checkpoint rather than with this rank's share of it.
+    assigned_fqns = set(assigned_fqn_to_index_mapping)
+    file_metadata_by_rank = _read_safetensors_file_metadata_by_rank(
+        input_checkpoint_dir,
+        {
+            source_rank: item_metadata.rank_to_layout_info[source_rank]
+            for source_rank in _source_ranks_for_fqns(
+                item_metadata.nested_path_to_metadata,
+                assigned_fqns,
+            )
+        },
+        storage,
+    )
+    _log_phase(
+        event_logger,
+        "read_source_headers",
+        rank=rank,
+        source_files=len(file_metadata_by_rank),
+    )
+    _validate_header_fqns_are_known(
+        file_metadata_by_rank.values(),
+        fqn_to_num_bytes.keys(),
+    )
+    _validate_input_output_paths_are_disjoint(
+        input_file_paths=(
+            file_metadata.file_path for file_metadata in file_metadata_by_rank.values()
+        ),
+        output_file_paths=output_file_by_index.values(),
+    )
+    fqn_to_tensor_chunks = _build_fqn_to_tensor_chunks(
+        nested_path_to_metadata={
+            nested_path: groups
+            for nested_path, groups in item_metadata.nested_path_to_metadata.items()
+            if get_fqn_from_nested_path(nested_path) in assigned_fqns
+        },
+        rank_to_layout_info=item_metadata.rank_to_layout_info,
+        file_metadata_by_rank=file_metadata_by_rank,
+    )
+    tensor_chunks_by_index: dict[
+        int,
+        dict[str, list[_SerializedTensor]],
+    ] = {}
+    for fqn, index in assigned_fqn_to_index_mapping.items():
+        tensor_chunks_by_index.setdefault(index, {})[fqn] = fqn_to_tensor_chunks[fqn]
+    logger.info(
+        "Rank %s/%s assigned HF safetensors consolidation output_files=%s/%s "
+        "fqns=%s/%s bytes=%s/%s indices=%s",
+        rank,
+        world_size,
+        len(tensor_chunks_by_index),
+        len(output_file_by_index),
+        len(assigned_fqn_to_index_mapping),
+        len(fqn_to_index_mapping),
+        sum(fqn_to_num_bytes[fqn] for fqn in assigned_fqn_to_index_mapping),
+        sum(fqn_to_num_bytes.values()),
+        sorted(assigned_indices),
+    )
+    _log_phase(
+        event_logger,
+        "assign_work",
+        rank=rank,
+        output_files=len(tensor_chunks_by_index),
+        fqns=len(assigned_fqn_to_index_mapping),
+    )
+
+    output_path = Path(output_dir)
+    if rank == 0 and not storage.exists(output_path):
+        storage.mkdir(output_path)
+    if barrier is not None:
+        barrier.execute_barrier(timeout_secs=barrier_timeout_secs)
+    _log_phase(event_logger, "create_output_dir", rank=rank)
+    _write_and_finalize_consolidated_output_files(
+        tensor_chunks_by_index=tensor_chunks_by_index,
+        fqn_to_index_mapping=fqn_to_index_mapping,
+        fqn_to_num_bytes=fqn_to_num_bytes,
+        output_file_by_index=output_file_by_index,
+        output_dir=output_dir,
+        storage=storage,
+        rank=rank,
+        barrier=barrier,
+        barrier_timeout_secs=barrier_timeout_secs,
+        item_key=item_key,
+    )
+    logger.info(
+        "Finished HF safetensors consolidation rank=%s output_files=%s "
+        "fqns=%s bytes=%s",
+        rank,
+        len(tensor_chunks_by_index),
+        len(assigned_fqn_to_index_mapping),
+        sum(fqn_to_num_bytes[fqn] for fqn in assigned_fqn_to_index_mapping),
+        extra=event_logger(
+            EventType.LOG_METRIC,
+            metric_name=f"{_HF_CONSOLIDATION_METRIC_PREFIX}.e2e.latency_ms",
+            end_to_end=True,
             rank=rank,
             output_files=len(tensor_chunks_by_index),
             fqns=len(assigned_fqn_to_index_mapping),
-        )
-
-        output_path = Path(output_dir)
-        if rank == 0 and not storage.exists(output_path):
-            storage.mkdir(output_path)
-        if use_distributed:
-            assert consolidation_process_group is not None
-            dist.barrier(group=consolidation_process_group)
-        _log_phase(event_logger, "create_output_dir", rank=rank)
-        _write_and_finalize_consolidated_output_files(
-            tensor_chunks_by_index=tensor_chunks_by_index,
-            fqn_to_index_mapping=fqn_to_index_mapping,
-            fqn_to_num_bytes=fqn_to_num_bytes,
-            output_file_by_index=output_file_by_index,
-            output_dir=output_dir,
-            storage=storage,
-            rank=rank,
-            use_distributed=use_distributed,
-            consolidation_process_group=consolidation_process_group,
-            item_key=item_key,
-        )
-        logger.info(
-            "Finished HF safetensors consolidation rank=%s output_files=%s "
-            "fqns=%s bytes=%s",
-            rank,
-            len(tensor_chunks_by_index),
-            len(assigned_fqn_to_index_mapping),
-            sum(fqn_to_num_bytes[fqn] for fqn in assigned_fqn_to_index_mapping),
-            extra=event_logger(
-                EventType.LOG_METRIC,
-                metric_name=f"{_HF_CONSOLIDATION_METRIC_PREFIX}.e2e.latency_ms",
-                end_to_end=True,
-                rank=rank,
-                output_files=len(tensor_chunks_by_index),
-                fqns=len(assigned_fqn_to_index_mapping),
-            ),
-        )
-    finally:
-        if created_consolidation_process_group:
-            assert consolidation_process_group is not None
-            destroy_event_logger = EventLogger()
-            dist.destroy_process_group(consolidation_process_group)
-            _log_phase(destroy_event_logger, "destroy_process_group", rank=rank)
+        ),
+    )
 
 
 def _read_safetensors_file_metadata_by_rank(
@@ -493,29 +487,34 @@ def _default_fqn_to_index_mapping(
     return {fqn: owner + 1 for fqn, owner in fqn_to_owner.items()}
 
 
-def _create_consolidation_process_group(
+def _create_consolidation_barrier(
     rank: int,
     world_size: int,
     output_index_owners: Iterable[int],
     use_distributed: bool,
-) -> tuple[bool, dist.ProcessGroup | None, bool]:
+) -> tuple[bool, Barrier | None]:
     if not use_distributed:
-        return rank == 0, None, False
+        return rank == 0, None
 
+    # Every rank draws a generation, even ranks that own no output file, so
+    # that all ranks stay in step for a later consolidation with different
+    # owners.
+    generation = _next_barrier_generation(_consolidation_barrier_sequence)
     participating_ranks = sorted({0, *output_index_owners})
-    if len(participating_ranks) == world_size:
-        return True, dist.group.WORLD, False
-    # Every rank of the default group enters new_group, including the ranks
-    # left out of the new group. A backend may build the subgroup with a
-    # collective over its parent, as NCCL does by splitting the parent
-    # communicator, and the owners would wait for ranks that never join.
-    process_group = dist.new_group(
-        ranks=participating_ranks,
-        group_desc="hf_safetensors_consolidation",
-    )
     if rank not in participating_ranks:
-        return False, None, False
-    return True, process_group, True
+        return False, None
+    barrier = DefaultStoreBarrierConfig(
+        key_prefix=_CONSOLIDATION_BARRIER_KEY_PREFIX,
+        generation=generation,
+    ).create_barrier(
+        RankInfo(
+            global_rank=rank,
+            global_world_size=world_size,
+            role_rank=participating_ranks.index(rank),
+            role_world_size=len(participating_ranks),
+        )
+    )
+    return True, barrier
 
 
 def _write_and_finalize_consolidated_output_files(
@@ -529,8 +528,8 @@ def _write_and_finalize_consolidated_output_files(
     output_dir: str,
     storage: Storage,
     rank: int,
-    use_distributed: bool,
-    consolidation_process_group: dist.ProcessGroup | None,
+    barrier: Barrier | None,
+    barrier_timeout_secs: int,
     item_key: str,
 ) -> None:
     event_logger = EventLogger()
@@ -545,9 +544,8 @@ def _write_and_finalize_consolidated_output_files(
         rank=rank,
         output_files=len(tensor_chunks_by_index),
     )
-    if use_distributed:
-        assert consolidation_process_group is not None
-        dist.barrier(group=consolidation_process_group)
+    if barrier is not None:
+        barrier.execute_barrier(timeout_secs=barrier_timeout_secs)
         _log_phase(event_logger, "wait_for_output_files", rank=rank)
     if rank == 0:
         _write_overall_hf_index_file(
@@ -559,9 +557,8 @@ def _write_and_finalize_consolidated_output_files(
             item_key=item_key,
         )
         _log_phase(event_logger, "write_index", rank=rank)
-    if use_distributed:
-        assert consolidation_process_group is not None
-        dist.barrier(group=consolidation_process_group)
+    if barrier is not None:
+        barrier.execute_barrier(timeout_secs=barrier_timeout_secs)
         _log_phase(event_logger, "wait_for_index", rank=rank)
 
 
