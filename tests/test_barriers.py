@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import concurrent.futures as cf
+import itertools
 import multiprocessing as mp
 import os
 import pickle
@@ -17,6 +18,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.distributed.fake_pg import FakeStore
+from torch_checkpointing import barriers
 from torch_checkpointing.barriers import (
     _default_store_connection_info,
     _FileStoreConnectionInfo,
@@ -592,6 +594,17 @@ def test_generation_separates_worker_restarts(monkeypatch):
     # The counter alone repeats after a restart, since the process is new.
     assert before_restart.startswith("0.")
     assert after_restart.startswith("1.")
+
+
+def test_next_barrier_generation_draws_from_a_callers_own_sequence(monkeypatch):
+    monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", "3")
+    before = DefaultStoreBarrierConfig().generation
+    own = itertools.count(7)
+    assert barriers._next_barrier_generation(own) == "3.7"
+    assert barriers._next_barrier_generation(own) == "3.8"
+    after = DefaultStoreBarrierConfig().generation
+    # Only `after` itself advanced the shared sequence.
+    assert int(after.split(".")[1]) == int(before.split(".")[1]) + 1
 
 
 def test_generation_survives_serialization(tcpstore_server):
