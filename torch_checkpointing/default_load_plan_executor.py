@@ -666,14 +666,14 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
                 return False
             except Exception:
                 # Only the first failure is raised to the caller; log every one.
-                logger.exception("Reading %s failed", part_paths)
+                logger.exception("Reading %s failed", current_path)
                 raise
             finally:
                 chunks.put(chunk)
 
         full_file_ranks = list(plans_by_rank)
         if read_strategy is not ReshardingReadStrategy.FULL_FILE:
-            # A worker reads one file at a time, so more workers than files
+            # A worker reads one source rank's files, so more workers than source ranks
             # would only pin chunks that no worker can use.
             max_workers = min(file_read_workers, len(plans_by_rank))
             # One chunk per worker, so no worker waits for one. The pool exits

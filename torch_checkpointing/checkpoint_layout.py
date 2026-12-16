@@ -349,14 +349,14 @@ class LayoutInfo:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the layout info to a dictionary."""
-        d: dict[str, Any] = {
+        layout_dict: dict[str, Any] = {
             "file_path": self.file_path,
             "serialization_format": self.serialization_format.to_dict(),
         }
-        # Omitted for one part, so unsplit layouts serialize as before.
+        # Written only for a split item, so readers without num_parts still parse unsplit layouts.
         if self.num_parts > 1:
-            d["num_parts"] = self.num_parts
-        return d
+            layout_dict["num_parts"] = self.num_parts
+        return layout_dict
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "LayoutInfo":
@@ -388,7 +388,7 @@ def split_into_parts(value: Any, num_parts: int) -> list[dict[Any, Any]]:
         split_into_parts({"a": buffer[:4], "b": buffer[4:]}, num_parts=2)
         # -> [{"a": buffer[:4], "b": buffer[4:]}, {}]
 
-    ``merge_parts`` reverses it.
+    ``merge_parts`` puts the parts back into one dict; keys come back grouped by part.
     """
     import torch
     from torch.distributed.tensor import DTensor

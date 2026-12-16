@@ -87,7 +87,7 @@ def test_layout_names_one_file_per_part_and_round_trips_through_dict() -> None:
         "rank_0/optimizer.part2.pt",
     ]
     assert LayoutInfo.from_dict(layout.to_dict()) == layout
-    # An unsplit layout serializes as it did before parts existed.
+    # An unsplit layout has no num_parts key, so readers without num_parts parse it.
     assert LayoutInfo("model_0.pt", TorchSerialization()).to_dict() == {
         "file_path": "model_0.pt",
         "serialization_format": {"type": "TorchSerialization"},
