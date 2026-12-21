@@ -11,6 +11,7 @@ import logging
 import os
 import random
 import shutil
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,7 +21,11 @@ import numpy as np
 import pytest
 import torch
 from torch.testing._internal.common_utils import TestCase
-from torch_checkpointing.storage import filesystem
+from torch_checkpointing.storage import _parallel_writer, filesystem
+from torch_checkpointing.storage._parallel_writer import (
+    _DIRECT_IO_ALIGNMENT,
+    _ParallelFileWriter,
+)
 from torch_checkpointing.storage.base_storage import ReadArgs
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from typing_extensions import Buffer
@@ -431,13 +436,22 @@ def _rejecting_direct_writes() -> Iterator[None]:
     """Refuse every write on an O_DIRECT descriptor, as ext4 and XFS refuse
     unaligned ones."""
     real_write = os.write
+    real_pwrite = os.pwrite
 
     def write(fd: int, data: Buffer) -> int:
         if _has_o_direct(fd):
-            raise OSError(errno.EINVAL, "unaligned O_DIRECT write")
+            raise OSError(errno.EINVAL, "O_DIRECT write rejected")
         return real_write(fd, data)
 
-    with mock.patch.object(filesystem.os, "write", write):
+    def pwrite(fd: int, data: Buffer, offset: int) -> int:
+        if _has_o_direct(fd):
+            raise OSError(errno.EINVAL, "O_DIRECT pwrite rejected")
+        return real_pwrite(fd, data, offset)
+
+    with (
+        mock.patch.object(filesystem.os, "write", write),
+        mock.patch.object(_parallel_writer.os, "pwrite", pwrite),
+    ):
         yield
 
 
@@ -459,10 +473,17 @@ def _recording_direct_opens(*, refuse: bool) -> Iterator[list[str]]:
 
 
 @requires_o_direct
-def test_direct_io_write_falls_back_to_buffered_on_einval(tmp_path: Path) -> None:
+@pytest.mark.parametrize("write_workers", [1, 4])
+def test_direct_io_write_falls_back_to_buffered_on_einval(
+    tmp_path: Path, write_workers: int
+) -> None:
     path = tmp_path / "data.pt"
     state = {"small": torch.arange(10.0), "large": torch.randn(1 << 20)}
-    storage = LocalFileSystemStorageConfig(use_direct_io=True).create_storage()
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=True,
+        write_workers=write_workers,
+        write_chunk_bytes=64 * _DIRECT_IO_ALIGNMENT,
+    ).create_storage()
 
     with _rejecting_direct_writes():
         with storage.stream_write(path) as stream:
@@ -490,11 +511,15 @@ def test_write_to_missing_directory_raises_file_not_found(
 
 
 @requires_o_direct
+@pytest.mark.parametrize("write_workers", [1, 4])
 def test_direct_io_write_refusal_is_remembered_by_the_storage(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, write_workers: int
 ) -> None:
     paths = [tmp_path / f"data_{i}.bin" for i in range(3)]
-    storage = LocalFileSystemStorageConfig(use_direct_io=True).create_storage()
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=True, write_workers=write_workers
+    ).create_storage()
+    payload_size = 2 * _DIRECT_IO_ALIGNMENT
 
     with (
         _recording_direct_opens(refuse=False) as direct_opens,
@@ -502,10 +527,10 @@ def test_direct_io_write_refusal_is_remembered_by_the_storage(
         caplog.at_level(logging.WARNING),
     ):
         for i, path in enumerate(paths):
-            storage.write(path, bytes([i]) * 1000)
+            storage.write(path, bytes([i]) * payload_size)
 
     for i, path in enumerate(paths):
-        assert path.read_bytes() == bytes([i]) * 1000
+        assert path.read_bytes() == bytes([i]) * payload_size
     # Only the first file tries O_DIRECT, and the refusal is logged once.
     assert direct_opens == [str(paths[0])]
     assert caplog.text.count("O_DIRECT write failed") == 1
@@ -546,3 +571,189 @@ def test_file_exists_answers_for_a_file_name(tmp_path: Path) -> None:
     # A directory passed by mistake is not a file, as on an object store.
     assert storage.exists(tmp_path)
     assert not storage.file_exists(tmp_path)
+
+
+def test_storage_config_validates_write_settings() -> None:
+    with pytest.raises(ValueError, match="write_workers"):
+        LocalFileSystemStorageConfig(write_workers=0)
+    with pytest.raises(ValueError, match="write_chunk_bytes"):
+        LocalFileSystemStorageConfig(write_chunk_bytes=0)
+    with pytest.raises(ValueError, match="write_chunk_bytes"):
+        LocalFileSystemStorageConfig(write_chunk_bytes=_DIRECT_IO_ALIGNMENT + 1)
+
+
+def test_parallel_writer_round_trip_multiple_chunks(tmp_path: Path) -> None:
+    path = tmp_path / "weights.pt"
+    chunk_bytes = 2 * _DIRECT_IO_ALIGNMENT
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=False, write_workers=4, write_chunk_bytes=chunk_bytes
+    ).create_storage()
+    state = {f"w{i}": torch.randn(128, 128) for i in range(8)}
+
+    with storage.stream_write(path) as stream:
+        assert isinstance(stream, _ParallelFileWriter)
+        torch.save(state, stream)
+        assert stream._pool is not None
+
+    loaded = torch.load(path, weights_only=True)
+    assert loaded.keys() == state.keys()
+    for k, v in state.items():
+        assert torch.equal(loaded[k], v)
+
+
+def test_parallel_writer_lazy_pool_for_small_files(tmp_path: Path) -> None:
+    path = tmp_path / "small.bin"
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=False,
+        write_workers=4,
+        write_chunk_bytes=4 * _DIRECT_IO_ALIGNMENT,
+    ).create_storage()
+
+    with storage.stream_write(path) as stream:
+        assert isinstance(stream, _ParallelFileWriter)
+        stream.write(b"tiny payload")
+        assert stream._pool is None
+
+    assert path.read_bytes() == b"tiny payload"
+
+
+@requires_o_direct
+def test_parallel_writer_unaligned_tail_preserves_direct_io_for_later_files(
+    tmp_path: Path,
+) -> None:
+    small_path = tmp_path / "small.bin"
+    large_path = tmp_path / "large.bin"
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=True,
+        write_workers=4,
+        write_chunk_bytes=2 * _DIRECT_IO_ALIGNMENT,
+    ).create_storage()
+
+    with _recording_direct_opens(refuse=False) as direct_opens:
+        # Small unaligned file clears O_DIRECT only on its own fd.
+        storage.write(small_path, b"x" * 1000)
+        assert storage._try_direct_io
+        # Subsequent file still opens with O_DIRECT.
+        payload = os.urandom(3 * _DIRECT_IO_ALIGNMENT + 123)
+        storage.write(large_path, payload)
+
+    assert direct_opens == [str(small_path), str(large_path)]
+    assert small_path.read_bytes() == b"x" * 1000
+    assert large_path.read_bytes() == payload
+
+
+@requires_o_direct
+def test_parallel_writer_concurrent_einval_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "concurrent.bin"
+    chunk_bytes = 2 * _DIRECT_IO_ALIGNMENT
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=True, write_workers=4, write_chunk_bytes=chunk_bytes
+    ).create_storage()
+    payload = os.urandom(8 * chunk_bytes + 333)
+    real_pwrite = os.pwrite
+    barrier = threading.Barrier(2)
+    tripped = threading.Event()
+
+    def racing_pwrite(fd: int, data: Buffer, offset: int) -> int:
+        if _has_o_direct(fd):
+            if not tripped.is_set():
+                try:
+                    barrier.wait(timeout=2.0)
+                except threading.BrokenBarrierError:
+                    pass
+                tripped.set()
+            raise OSError(errno.EINVAL, "O_DIRECT rejected concurrently")
+        return real_pwrite(fd, data, offset)
+
+    with (
+        mock.patch.object(_parallel_writer.os, "pwrite", racing_pwrite),
+        caplog.at_level(logging.WARNING),
+    ):
+        storage.write(path, payload)
+
+    assert path.read_bytes() == payload
+    assert not storage._try_direct_io
+    assert caplog.text.count("O_DIRECT write failed") == 1
+
+
+def test_parallel_writer_seek_flush_and_close(tmp_path: Path) -> None:
+    path = tmp_path / "seek.bin"
+    chunk_bytes = _DIRECT_IO_ALIGNMENT
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=False, write_workers=2, write_chunk_bytes=chunk_bytes
+    ).create_storage()
+
+    stream = storage.stream_write(path)
+    assert isinstance(stream, _ParallelFileWriter)
+    initial = b"A" * (2 * chunk_bytes + 50)
+    stream.write(initial)
+    assert stream.tell() == len(initial)
+    stream.flush()
+
+    assert stream.seek(10, io.SEEK_SET) == 10
+    stream.write(b"HELLO")
+    assert stream.seek(5, io.SEEK_CUR) == 20
+    stream.write(b"WORLD")
+    assert stream.seek(-5, io.SEEK_END) == len(initial) - 5
+    stream.write(b"END!!")
+    stream.close()
+    # Second close is a no-op.
+    stream.close()
+
+    with pytest.raises(ValueError, match="closed"):
+        stream.write(b"nope")
+
+    expected = bytearray(initial)
+    expected[10:15] = b"HELLO"
+    expected[20:25] = b"WORLD"
+    expected[-5:] = b"END!!"
+    assert path.read_bytes() == bytes(expected)
+
+
+def test_parallel_writer_propagates_worker_error_and_closes_fd(tmp_path: Path) -> None:
+    path = tmp_path / "fail.bin"
+    chunk_bytes = _DIRECT_IO_ALIGNMENT
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=False, write_workers=2, write_chunk_bytes=chunk_bytes
+    ).create_storage()
+    real_pwrite = os.pwrite
+    calls = 0
+
+    def failing_pwrite(fd: int, data: Buffer, offset: int) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_pwrite(fd, data, offset)
+
+    with mock.patch.object(_parallel_writer.os, "pwrite", failing_pwrite):
+        stream = storage.stream_write(path)
+        assert isinstance(stream, _ParallelFileWriter)
+        fd = stream.fileno()
+        with pytest.raises(OSError, match="No space left on device"):
+            try:
+                stream.write(b"x" * (4 * chunk_bytes))
+            finally:
+                stream.close()
+
+    assert stream.closed
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(fd)
+    assert exc_info.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("use_direct_io", [True, False])
+def test_fuse_mount_skips_parallel_writer(tmp_path: Path, use_direct_io: bool) -> None:
+    path = tmp_path / "fuse_file.bin"
+    storage = LocalFileSystemStorageConfig(
+        use_direct_io=use_direct_io, write_workers=8
+    ).create_storage()
+
+    with mock.patch.object(filesystem, "_is_fuse", return_value=True):
+        with storage.stream_write(path) as stream:
+            assert isinstance(stream, io.BufferedWriter)
+            stream.write(b"fuse sequential payload")
+
+    assert path.read_bytes() == b"fuse sequential payload"

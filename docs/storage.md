@@ -239,15 +239,20 @@ locally-mounted) filesystem.
 @dataclass
 class LocalFileSystemStorageConfig(StorageConfig):
     use_direct_io: bool = True
+    write_workers: int = 8
+    write_chunk_bytes: int = 16 * 1024 * 1024
 
     def create_storage(self) -> "LocalFileSystemStorage":
         return LocalFileSystemStorage(config=self)
 ```
 
-The single knob is `use_direct_io`, which defaults to `True`. It is threaded
-into the `LocalFileSystemStorage` instance (as `self._use_direct_io`) and
-controls whether writes (and reads that opt in via `ReadArgs`) attempt
-`O_DIRECT`.
+- `use_direct_io` (default `True`): controls whether writes (and reads that opt
+  in via `ReadArgs`) attempt `O_DIRECT`.
+- `write_workers` (default `8`): number of concurrent `os.pwrite` worker
+  threads used per large file write (`1` disables parallel `pwrite` and uses a
+  single-threaded `io.BufferedWriter`).
+- `write_chunk_bytes` (default `16 MiB`): page-aligned chunk size packed and
+  dispatched by each `pwrite` worker.
 
 ### O_DIRECT with automatic buffered-I/O fallback
 
@@ -256,26 +261,34 @@ checkpoint I/O. Filesystems differ in how much of it they support:
 
 - FUSE mounts, btrfs and tmpfs accept `O_DIRECT` reads and writes at any
   offset, length and buffer address.
-- ext4 and XFS accept the `O_DIRECT` open but reject, with `EINVAL`, reads and
-  writes that are not aligned to the device's logical block size. Serialized
-  checkpoint data is never aligned, so there every `O_DIRECT` write fails.
+- ext4 and XFS accept the `O_DIRECT` open and require reads and writes to be
+  aligned to the filesystem's logical block size.
 - Some filesystems refuse the `O_DIRECT` open itself.
 
 Support can only be found by trying, so the backend starts with `O_DIRECT` and
 switches to buffered I/O wherever the filesystem refuses it: at the open, on a
-read or on a write. A refused call transfers no data, so switching costs one
-failed system call. The `LocalFileSystemStorage` instance then stops trying
-`O_DIRECT` for later files, for reads and writes alike, and logs one warning.
+read or on an aligned write. A refused call transfers no data, so switching
+costs one failed system call. The `LocalFileSystemStorage` instance then stops
+trying `O_DIRECT` for later files, for reads and writes alike, and logs one
+warning.
 
-**Writes** go through an `io.BufferedWriter`, which `stream_write` returns and
-the whole-file `write` uses. When `use_direct_io` is set, the file is opened
-with `os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_DIRECT`, and the buffered
-writer wraps a raw file that writes with `O_DIRECT`. If a write is refused with
-`EINVAL`, the raw file clears `O_DIRECT` on the open file and retries; the
-failed write left the file offset unchanged, so the retry lands in the right
-place. If the open is refused, or `use_direct_io` is off, the file is opened
-with a plain `open(path, "wb")`. A missing parent directory raises
-`FileNotFoundError`.
+**Writes** default to `_ParallelFileWriter` (when `write_workers > 1` on
+non-FUSE POSIX filesystems), which packs sequential writes into page-aligned
+`write_chunk_bytes` private `mmap` buffers and issues concurrent `os.pwrite`
+calls across `write_workers` threads. On Linux FUSE mounts
+(`FUSE_SUPER_MAGIC`), writes automatically use the sequential single-threaded
+writer because object-store FUSE filesystems are typically append-only (and
+handle multipart uploads internally). This drives multi-connection throughput
+on networked filesystems (such as NFS with `nconnect`) and deeper queue depth
+on NVMe without splitting a checkpoint item across multiple files, and
+satisfies `O_DIRECT` alignment on XFS and ext4 for all aligned blocks (only an
+unaligned `< page_size` tail switches that file descriptor to buffered I/O
+without disabling `O_DIRECT` for subsequent files). Worker threads and extra
+buffers are created lazily once a file exceeds one chunk, so small metadata
+files pay no pool overhead. Setting `write_workers=1` falls back to a
+single-threaded `io.BufferedWriter` wrapping `_DirectIOWriter` (or plain
+`io.FileIO` when `O_DIRECT` is off or refused). A missing parent directory
+raises `FileNotFoundError`.
 
 **Reads** are governed by `ReadArgs`, *not* by the config's `use_direct_io`.
 When no `read_args` is passed, `stream_read` defaults to

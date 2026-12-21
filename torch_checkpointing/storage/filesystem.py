@@ -15,6 +15,12 @@ from pathlib import Path
 from typing_extensions import Buffer, override
 
 from ._direct_io import _DirectIOReader, _DirectIOWriter, _O_DIRECT
+from ._parallel_writer import (
+    _DIRECT_IO_ALIGNMENT,
+    _HAS_PWRITE,
+    _is_fuse,
+    _ParallelFileWriter,
+)
 from .base_storage import (
     _occupied_destination_error,
     ReadArgs,
@@ -24,11 +30,28 @@ from .base_storage import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WRITE_WORKERS: int = 8
+DEFAULT_WRITE_CHUNK_BYTES: int = 16 * 1024 * 1024
+
 
 @dataclass
 class LocalFileSystemStorageConfig(StorageConfig):
     # Put backend specific configs here.
     use_direct_io: bool = True
+    write_workers: int = DEFAULT_WRITE_WORKERS
+    write_chunk_bytes: int = DEFAULT_WRITE_CHUNK_BYTES
+
+    def __post_init__(self) -> None:
+        if self.write_workers < 1:
+            raise ValueError(f"write_workers must be >= 1, got {self.write_workers}")
+        if (
+            self.write_chunk_bytes <= 0
+            or self.write_chunk_bytes % _DIRECT_IO_ALIGNMENT != 0
+        ):
+            raise ValueError(
+                "write_chunk_bytes must be a positive multiple of "
+                f"{_DIRECT_IO_ALIGNMENT}, got {self.write_chunk_bytes}"
+            )
 
     def create_storage(self) -> "LocalFileSystemStorage":
         return LocalFileSystemStorage(config=self)
@@ -52,6 +75,8 @@ class LocalFileSystemStorage(Storage):
         if config is None:
             raise ValueError("config must be provided")
         self._use_direct_io = config.use_direct_io
+        self._write_workers = config.write_workers
+        self._write_chunk_bytes = config.write_chunk_bytes
         # Cleared once the filesystem refuses an O_DIRECT open, read or write,
         # so later files are read and written with buffered I/O without trying
         # O_DIRECT again. One flag covers both directions: filesystems apply the
@@ -66,21 +91,35 @@ class LocalFileSystemStorage(Storage):
                 "it and for later files"
             )
 
-    def _open_for_write(self, path: Path) -> io.BufferedWriter:
-        """Open file for writing, with O_DIRECT where the filesystem allows it."""
-        if self._use_direct_io and self._try_direct_io:
+    def _open_write_fd(self, path: Path) -> tuple[int, bool]:
+        flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+        if self._use_direct_io and self._try_direct_io and _O_DIRECT is not None:
             try:
-                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_DIRECT)
+                return os.open(path, flags | _O_DIRECT), True
             except OSError as e:
                 if e.errno != errno.EINVAL:
                     raise
                 self._disable_direct_io(path, "open")
-            else:
-                return io.BufferedWriter(
-                    _DirectIOWriter(fd, path, self._disable_direct_io),
-                    buffer_size=_buffer_size(fd),
-                )
-        return open(path, "wb")
+        return os.open(path, flags), False
+
+    def _open_for_write(self, path: Path) -> io.IOBase:
+        """Open file for writing, with O_DIRECT where the filesystem allows it."""
+        fd, is_direct = self._open_write_fd(path)
+        if self._write_workers > 1 and _HAS_PWRITE and not _is_fuse(fd):
+            return _ParallelFileWriter(
+                fd,
+                path,
+                use_direct_io=is_direct,
+                workers=self._write_workers,
+                chunk_bytes=self._write_chunk_bytes,
+                on_unsupported=self._disable_direct_io,
+            )
+        raw: io.RawIOBase = (
+            _DirectIOWriter(fd, path, self._disable_direct_io)
+            if is_direct
+            else io.FileIO(fd, "w", closefd=True)
+        )
+        return io.BufferedWriter(raw, buffer_size=_buffer_size(fd))
 
     def _open_for_read(self, path: Path, use_direct_io: bool) -> io.RawIOBase:
         """Open file for reading, with O_DIRECT if requested and the filesystem
