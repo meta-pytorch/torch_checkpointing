@@ -259,6 +259,15 @@ def _validate_offset_read_source(
     _validate_source_slice_bounds(tuple(source.shape), source_fqn, load_plan)
 
 
+def _load_plan_byte_start(
+    source: torch.Tensor, source_fqn: str, load_plan: LoadPlan
+) -> int:
+    """The file offset of the first byte ``load_plan`` reads from ``source``."""
+    source = _unwrap_dtensor(source)
+    _validate_offset_read_source(source, source_fqn, load_plan)
+    return _source_slice_byte_range(source, source_fqn, load_plan)[0]
+
+
 def _source_slice_byte_range(
     source: torch.Tensor, source_fqn: str, load_plan: LoadPlan
 ) -> tuple[int, int]:
@@ -739,7 +748,12 @@ class DefaultLoadPlanExecutor(LoadPlanExecutor):
                     "Unsupported serialization format "
                     f"{type(serialization_format).__name__}"
                 )
-            for path, source_fqn, plan in rank_plans:
+            for path, source_fqn, plan in sorted(
+                rank_plans,
+                key=lambda bound: _load_plan_byte_start(
+                    source_tensors[bound[1]], bound[1], bound[2]
+                ),
+            ):
                 _copy_source_tensor_slice(
                     stream,
                     source_tensors[source_fqn],

@@ -1359,6 +1359,31 @@ def test_transposed_source_is_read_once_in_file_order() -> None:
     assert chunk_bytes_read == source.numel() * source.element_size()
 
 
+def test_offset_reads_go_through_each_file_front_to_back() -> None:
+    """A file's slices are read in file order, whatever order their plans are in."""
+    sources = {name: torch.full((8,), float(i)) for i, name in enumerate("abc")}
+    checkpoint = io.BytesIO()
+    torch.save(sources, checkpoint)
+    path = Path("checkpoint.pt")
+    targets = {name: torch.zeros(8) for name in "cab"}
+
+    with patch.object(
+        executor_module, "_read_exact", wraps=executor_module._read_exact
+    ) as read_exact:
+        _execute_load_plans(
+            {(name,): [_whole_source_plan(sources[name])] for name in "cab"},
+            targets,
+            {0: LayoutInfo(str(path), TorchSerialization())},
+            _TrackingStorage(path, checkpoint.getvalue()),
+        )
+
+    for name, source in sources.items():
+        torch.testing.assert_close(targets[name], source)
+    offsets = [call.args[1] for call in read_exact.call_args_list]
+    assert len(offsets) == 3
+    assert offsets == sorted(offsets)
+
+
 @pytest.mark.gpus_needed_1
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_offset_reads_leave_no_host_memory_pinned() -> None:
