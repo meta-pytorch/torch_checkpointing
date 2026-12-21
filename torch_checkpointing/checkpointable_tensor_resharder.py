@@ -14,7 +14,9 @@ block of the logical global tensor. A tensor implementing
 derived from its placements. Any other tensor is recorded as
 ``UnannotatedTensorShardingMetadata``: one shard covering the whole tensor.
 Loading needs nothing else: each target shard is filled from the saved shards
-that overlap it.
+that overlap it. A tensor saved as ``DTensorShardingMetadata``, as
+``DefaultResharder`` saves a ``DTensor``, is read as the shards each rank that
+saved it holds.
 
 This resharder is experimental. For loads of ``DTensor`` state,
 ``DefaultResharder`` is still recommended.
@@ -34,6 +36,7 @@ from .checkpoint_layout import SafetensorsSerialization
 from .checkpointable import CheckpointableTensor
 from .checkpointable_tensor_metadata import (
     _chunks,
+    _unique_chunks_across_ranks,
     CheckpointableTensorShardingMetadata,
 )
 from .distributed_metadata import (
@@ -42,6 +45,7 @@ from .distributed_metadata import (
     ShardingMetadata,
     UnannotatedTensorShardingMetadata,
 )
+from .dtensor_metadata import DTensorShardingMetadata
 from .resharding import LoadPlan, Resharder, ReshardingInfo
 from .resharding_utils import check_unannotated_tensor_sources
 from .tensor_chunk import TensorChunk, TensorSlice
@@ -54,14 +58,17 @@ __all__ = ["CheckpointableTensorResharder"]
 
 # A chunk of a source tensor, and the rank to read it from.
 _SourceChunkOnRank = tuple[int, TensorChunk]
+
+# Metadata this resharder records, and so can plan into.
 _TargetMetadata = (
     CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata
 )
 
-# Metadata this resharder can plan from and into.
+# Metadata this resharder can read saved chunks from.
 _PlannableMetadata = (
     CheckpointableTensorShardingMetadata,
     UnannotatedTensorShardingMetadata,
+    DTensorShardingMetadata,
 )
 
 
@@ -169,11 +176,11 @@ class CheckpointableTensorResharder(Resharder):
     - Any other tensor, which the rank saving it holds whole. Only the ranks
       that saved such a tensor are read for it.
 
-    It cannot interpret ``DTensorShardingMetadata`` that ``DefaultResharder``
-    saved: a load that reshards a path saved that way reports it in
-    ``ReshardingInfo.non_reshardable_paths``. Such a path does not by itself
-    make a plain tensor target reshard, so when nothing else in the item needs
-    resharding, the reader loads the whole item directly.
+    It also reads tensors saved as ``DTensorShardingMetadata``, as
+    ``DefaultResharder`` saves a ``DTensor``: as the shards each rank that saved
+    it holds. Such a path does not by itself make a plain tensor target
+    reshard, so when nothing else in the item needs resharding, the reader
+    loads the whole item directly.
 
     Each part of a target shard is read from the lowest source rank that saved
     it, so replicated and overlapping saved shards are each read once. A path is
@@ -234,8 +241,8 @@ class CheckpointableTensorResharder(Resharder):
         The metadata describes one rank's local tensor, so a target matches only
         what this rank saved: another rank that saved equal metadata wrote a
         different file. A plain tensor target saved only as
-        ``DTensorShardingMetadata`` is not compared, as this resharder cannot
-        interpret that metadata. Safetensors sources are always resharded.
+        ``DTensorShardingMetadata`` is not compared, so it does not by itself
+        make the item reshard. Safetensors sources are always resharded.
 
         Raises:
             ValueError: If the ranks that saved a requested plain tensor
@@ -254,7 +261,7 @@ class CheckpointableTensorResharder(Resharder):
             return True
         rank = dist.get_rank() if dist.is_initialized() else 0
         # The source keeps group lists alive for this decision. Reuse the
-        # rank lookup and skip lists of metadata we cannot interpret for plain targets.
+        # rank lookup, and skip lists of DTensor metadata for plain targets.
         saved_by_rank: dict[int, ShardingMetadata | None] = {}
         comparable_to_plain: dict[int, bool] = {}
         for nested_path, target_sharding in target_metadata.items():
@@ -265,7 +272,7 @@ class CheckpointableTensorResharder(Resharder):
             if isinstance(target_sharding, UnannotatedTensorShardingMetadata):
                 if key not in comparable_to_plain:
                     comparable_to_plain[key] = any(
-                        isinstance(group.sharding_metadata, _PlannableMetadata)
+                        isinstance(group.sharding_metadata, _TargetMetadata)
                         for group in groups
                     )
                 if not comparable_to_plain[key]:
@@ -313,7 +320,7 @@ class CheckpointableTensorResharder(Resharder):
             plans = (
                 self._plan_path(nested_path, target_sharding, source_metadata, planned)
                 if nested_path in targets
-                and isinstance(target_sharding, _PlannableMetadata)
+                and isinstance(target_sharding, _TargetMetadata)
                 else None
             )
             if plans is None:
@@ -358,7 +365,8 @@ class CheckpointableTensorResharder(Resharder):
     ) -> tuple[LoadPlan, ...] | None:
         """Plans that fill the target at ``nested_path`` from ``groups``, or None."""
         source_chunks: list[_SourceChunkOnRank] = []
-        # Every rank of a group saved the same shards: read them from the lowest.
+        # Groups by their lowest rank, each chunk with the lowest rank of its
+        # group that holds it: each part is read from the lowest rank that saved it.
         for group in sorted(groups, key=lambda group: min(group.ranks)):
             saved = group.sharding_metadata
             if (
@@ -373,10 +381,7 @@ class CheckpointableTensorResharder(Resharder):
                     target_sharding.global_shape,
                 )
                 return None
-            rank = min(group.ranks)
-            source_chunks.extend(
-                (rank, source_chunk) for source_chunk in _chunks(saved)
-            )
+            source_chunks.extend(_unique_chunks_across_ranks(saved, group.ranks))
 
         plans: list[LoadPlan] = []
         for target in _chunks(target_sharding):

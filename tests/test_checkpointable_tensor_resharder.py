@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch_checkpointing.checkpointable_tensor_metadata as metadata_module
 from safetensors.torch import save_file
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
@@ -28,6 +29,7 @@ from torch_checkpointing.checkpointable_tensor_metadata import (
 from torch_checkpointing.checkpointable_tensor_resharder import (
     CheckpointableTensorResharder,
 )
+from torch_checkpointing.default_resharder import DefaultResharder
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
     DistributedMetadata,
@@ -211,20 +213,63 @@ def test_generate_load_plans_reads_each_block_once_from_the_lowest_rank() -> Non
     }
 
 
-_REPLICATED_DTENSOR = DTensorShardingMetadata(
-    global_shape=(8, 6),
-    dtype="torch.float32",
-    stride=(6, 1),
-    mesh_spec=DeviceMeshSpec(device_type="cpu", mesh_shape=(1,), mesh_data=(0,)),
-    placements=(ReplicateSpec(),),
-)
+def test_generate_load_plans_reads_a_replicated_dtensor_from_its_lowest_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every rank of the group saved all of it, so it is read from the lowest.
+
+    No rank's chunks are derived from the placements.
+    """
+    saved = DTensorShardingMetadata(
+        global_shape=(8, 6),
+        dtype="torch.float32",
+        stride=(6, 1),
+        mesh_spec=DeviceMeshSpec(
+            device_type="cpu", mesh_shape=(3,), mesh_data=(3, 1, 2)
+        ),
+        placements=(ReplicateSpec(),),
+    )
+    source = DistributedItemMetadata(
+        nested_path_to_metadata={
+            ("weight",): [
+                GlobalObjectMetadata(sharding_metadata=saved, ranks=(1, 2, 3))
+            ]
+        },
+        rank_to_layout_info=dict.fromkeys(range(4)),
+    )
+    weight = _rows((2, 6))
+    derived: list[object] = []
+    compute = metadata_module._compute_local_shape_and_chunks
+
+    def counting(*args: object) -> object:
+        derived.append(args)
+        return compute(*args)
+
+    monkeypatch.setattr(metadata_module, "_compute_local_shape_and_chunks", counting)
+
+    info = CheckpointableTensorResharder().generate_load_plans(
+        "model", {"weight": weight}, {("weight",): _metadata(weight)}, source
+    )
+
+    assert derived == []
+    assert info.non_reshardable_paths == []
+    assert info.nested_path_to_load_plans == {
+        ("weight",): (
+            LoadPlan(
+                offsets=(0, 0),
+                sizes=(4, 6),
+                src_rank=1,
+                src_offsets=(2, 0),
+                src_sizes=(4, 6),
+            ),
+        )
+    }
 
 
 @pytest.mark.parametrize(
     "saved",
     [
         pytest.param({}, id="missing-from-source"),
-        pytest.param({0: _REPLICATED_DTENSOR}, id="saved-as-dtensor-metadata"),
         pytest.param(
             {
                 0: CheckpointableTensorShardingMetadata(
@@ -394,9 +439,18 @@ def test_generate_load_plans_keeps_different_source_groupings_separate(
             id="incomplete-coverage",
         ),
         pytest.param(
-            {0: _REPLICATED_DTENSOR},
-            "Source metadata DTensorShardingMetadata for path {path} cannot fill",
-            id="unsupported-source",
+            {
+                0: CheckpointableTensorShardingMetadata(
+                    global_shape=(8, 5),
+                    global_offsets=((0, 0),),
+                    local_offsets=((0, 0),),
+                    local_sizes=((8, 5),),
+                    dtype="torch.float32",
+                )
+            },
+            "Source metadata CheckpointableTensorShardingMetadata for path {path} "
+            "cannot fill",
+            id="different-global-shape",
         ),
     ],
 )
@@ -598,6 +652,57 @@ def test_load_reshards_dtensors_across_placements(
         # Saved as safetensors would save it: the bare local tensor.
         torch.save({"weight": dtensor._local_tensor}, tmp_path / f"model_{rank}.pt")
     source = _source({("weight",): saved}, dict.fromkeys(range(4)))
+    storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
+
+    for rank in range(4):
+        with fake_process_group(rank, world_size=4):
+            expected = _dtensor(global_tensor, *_MESH_PLACEMENTS[loaded_as])
+            target = {
+                "weight": _dtensor(torch.zeros(7, 5), *_MESH_PLACEMENTS[loaded_as])
+            }
+            missing = plan_and_execute(
+                resharder,
+                source_path=tmp_path,
+                item_key="model",
+                target_metadata=resharder.extract_sharding_metadata("model", target),
+                source_metadata=source,
+                target=target,
+                storage=storage,
+            )
+
+        assert missing == []
+        torch.testing.assert_close(
+            target["weight"]._local_tensor, expected._local_tensor
+        )
+
+
+@pytest.mark.parametrize(
+    ("saved_as", "loaded_as"),
+    [
+        ("2d-shard", "strided-then-shard"),
+        ("shard-then-strided", "replicate-then-shard"),
+        ("strided-then-shard", "row-shard"),
+        ("replicate-then-shard", "shard-then-strided"),
+    ],
+)
+def test_load_reads_dtensors_that_default_resharder_saved(
+    tmp_path: Path, saved_as: str, loaded_as: str
+) -> None:
+    """The saved ``DTensorShardingMetadata`` gives the chunks each rank that saved it holds."""
+    global_tensor = torch.arange(35, dtype=torch.float32).reshape(7, 5)
+    saved: dict[int, ShardingMetadata] = {}
+    for rank in range(4):
+        with fake_process_group(rank, world_size=4):
+            dtensor = _dtensor(global_tensor, *_MESH_PLACEMENTS[saved_as])
+            saved[rank] = DefaultResharder().extract_sharding_metadata(
+                "model", {"weight": dtensor}
+            )[("weight",)]
+        torch.save({"weight": dtensor._local_tensor}, tmp_path / f"model_{rank}.pt")
+    assert all(
+        isinstance(metadata, DTensorShardingMetadata) for metadata in saved.values()
+    )
+    source = _source({("weight",): saved}, dict.fromkeys(range(4)))
+    resharder = CheckpointableTensorResharder()
     storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
 
     for rank in range(4):

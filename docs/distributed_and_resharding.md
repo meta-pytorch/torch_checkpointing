@@ -685,10 +685,8 @@ its local offset and its size. It accepts these kinds of tensors:
 
 Any other tensor is recorded as `UnannotatedTensorShardingMetadata` and loaded
 as a whole tensor from the ranks that saved it, as described under "Plain
-tensors" in §5c. This resharder cannot interpret the `DTensorShardingMetadata`
-that `DefaultResharder` saves: a resharded path saved that way is reported as
-non-reshardable, so the load lists it as missing, and such a path alone does
-not make a plain target reshard.
+tensors" in §5c. A plain target saved as `DTensorShardingMetadata` alone does
+not make its item reshard.
 
 A Hugging Face export saved with it can be consolidated: consolidation reads
 each shard from where it sits in the tensor its rank wrote, including shards with
@@ -701,6 +699,12 @@ shards do not fully cover is reported as non-reshardable. The metadata describes
 one rank, so `should_reshard` compares each target with what *this* rank saved,
 not with any rank's metadata. The plans it emits are plain copies that
 `DefaultLoadPlanExecutor` executes.
+
+The saved shards need not have been recorded by this resharder. A tensor saved
+as `DTensorShardingMetadata`, as `DefaultResharder` saves a `DTensor`, is read
+as the shards each rank that saved it holds, derived from its placements. One
+replicated along every mesh dimension is read whole from the lowest rank that
+saved it, without deriving any rank's shards.
 
 ### The direct-read fast path vs. `should_reshard`
 

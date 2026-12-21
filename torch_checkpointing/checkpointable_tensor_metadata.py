@@ -333,3 +333,39 @@ def _chunks(
         for global_offset, local_offset, local_size in chunks
         if all(local_size)
     )
+
+
+def _unique_chunks_across_ranks(
+    metadata: (
+        CheckpointableTensorShardingMetadata
+        | UnannotatedTensorShardingMetadata
+        | DTensorShardingMetadata
+    ),
+    ranks: Sequence[int],
+) -> list[tuple[int, TensorChunk]]:
+    """Each non-empty chunk of the global tensor ``ranks`` hold, once, with the lowest that holds it.
+
+    ``CheckpointableTensorShardingMetadata`` and
+    ``UnannotatedTensorShardingMetadata`` are the same on every rank of their
+    group, so each of ``ranks`` holds the chunks they list. A
+    ``DTensorShardingMetadata`` replicated along every mesh dimension gives each
+    rank all of the tensor, which is held whole by the lowest, without deriving
+    every rank's chunks. Other placements derive each rank's chunks via
+    ``_chunks`` and keep each global chunk from the lowest rank that holds it.
+
+    Raises:
+        ValueError: If a rank is not in the mesh of a
+            ``DTensorShardingMetadata``, or a placement is unsupported.
+    """
+    lowest = min(ranks)
+    if not isinstance(metadata, DTensorShardingMetadata):
+        return [(lowest, chunk) for chunk in _chunks(metadata)]
+    if all(isinstance(placement, ReplicateSpec) for placement in metadata.placements):
+        return [(lowest, chunk) for chunk in _chunks(metadata, lowest)]
+    # Keyed by where each chunk is in the global tensor, so a chunk that several
+    # ranks hold is kept from the lowest.
+    held: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[int, TensorChunk]] = {}
+    for rank in sorted(ranks):
+        for chunk in _chunks(metadata, rank):
+            held.setdefault((chunk.global_offset, chunk.local_size), (rank, chunk))
+    return list(held.values())

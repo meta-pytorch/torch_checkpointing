@@ -342,8 +342,8 @@ this rank's target layout. Items with no resharder are read back directly.
   `CheckpointableTensor` protocol, which describe their own shards of a global
   tensor, and DTensors, whose shards it derives from their placements. It
   records a plain tensor as a whole tensor held by the rank that saved it, as
-  `DefaultResharder` does. Import it from
-  `torch_checkpointing.checkpointable_tensor_resharder`.
+  `DefaultResharder` does. It also loads what `DefaultResharder` saved. Import
+  it from `torch_checkpointing.checkpointable_tensor_resharder`.
 - **Custom `Resharder`** — for tensors sharded by another annotation system,
   subclass `Resharder` and implement its two abstract methods,
   `extract_sharding_metadata()` and `generate_load_plans()`. A resharder plans
