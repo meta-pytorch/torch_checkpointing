@@ -340,9 +340,9 @@ this rank's target layout. Items with no resharder are read back directly.
 - **`CheckpointableTensorResharder()`** (experimental; for DTensor state,
   `DefaultResharder` is still preferred) — reshards tensors implementing the
   `CheckpointableTensor` protocol, which describe their own shards of a global
-  tensor, and DTensors, whose shards it derives from their placements. Unlike
-  `DefaultResharder`, it does not treat other tensors as replicated: when their
-  item reshards, they are reported missing instead of loaded. Import it from
+  tensor, and DTensors, whose shards it derives from their placements. It
+  records a plain tensor as a whole tensor held by the rank that saved it, as
+  `DefaultResharder` does. Import it from
   `torch_checkpointing.checkpointable_tensor_resharder`.
 - **Custom `Resharder`** — for tensors sharded by another annotation system,
   subclass `Resharder` and implement its two abstract methods,

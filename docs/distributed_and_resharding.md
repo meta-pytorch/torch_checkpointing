@@ -606,9 +606,6 @@ with tensor parallelism uses, gives each rank one chunk. As in
 `CheckpointableTensorResharder`, chunks are used as the placements give them and
 not merged, even where adjacent ones form one rectangle (a `StridedShardSpec` on a
 mesh dim of size 1, say); that costs a few extra `LoadPlan`s for the same data.
-`compute_local_shard_info`, which describes a rank's local tensor by one global
-offset, accepts several chunks only when one offset describes them, and raises
-otherwise.
 
 Its `generate_load_plans` intersects every chunk of each source rank with every
 chunk of the current rank's target, and emits one `LoadPlan` per overlap, with
@@ -692,6 +689,10 @@ tensors" in §5c. This resharder cannot interpret the `DTensorShardingMetadata`
 that `DefaultResharder` saves: a resharded path saved that way is reported as
 non-reshardable, so the load lists it as missing, and such a path alone does
 not make a plain target reshard.
+
+A Hugging Face export saved with it can be consolidated: consolidation reads
+each shard from where it sits in the tensor its rank wrote, including shards with
+padding between them or that do not span every column.
 
 On load, each target shard is filled from the saved shards that overlap it, and
 each part is read from the lowest source rank that saved it, so replicated or

@@ -32,7 +32,10 @@ from typing_extensions import override
 from ._plan_cache import _LayoutPlanCache
 from .checkpoint_layout import SafetensorsSerialization
 from .checkpointable import CheckpointableTensor
-from .checkpointable_tensor_metadata import CheckpointableTensorShardingMetadata
+from .checkpointable_tensor_metadata import (
+    _chunks,
+    CheckpointableTensorShardingMetadata,
+)
 from .distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
@@ -60,37 +63,6 @@ _PlannableMetadata = (
     CheckpointableTensorShardingMetadata,
     UnannotatedTensorShardingMetadata,
 )
-
-
-def _chunks(
-    metadata: CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata,
-) -> list[TensorChunk]:
-    """The non-empty chunks that ``metadata`` lists."""
-    shape = tuple(metadata.global_shape)
-    if isinstance(metadata, UnannotatedTensorShardingMetadata):
-        if not all(shape):
-            return []
-        zeros = (0,) * len(shape)
-        return [
-            TensorChunk(
-                global_shape=shape,
-                global_offset=zeros,
-                local_offset=zeros,
-                local_size=shape,
-            )
-        ]
-    return [
-        TensorChunk(
-            global_shape=shape,
-            global_offset=global_offset,
-            local_offset=local_offset,
-            local_size=sizes,
-        )
-        for global_offset, local_offset, sizes in zip(
-            metadata.global_offsets, metadata.local_offsets, metadata.local_sizes
-        )
-        if all(sizes)
-    ]
 
 
 def _intersect(a: TensorSlice, b: TensorSlice) -> TensorSlice | None:

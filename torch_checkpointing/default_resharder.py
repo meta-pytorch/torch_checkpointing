@@ -31,26 +31,18 @@ see `_plan_cache.py`.
 
 import functools
 import logging
-import math
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
-from torch.distributed.tensor._utils import _compute_local_shape_and_global_offset
-from torch.distributed.tensor.placement_types import (
-    _StridedShard as DTensorStridedShard,
-    Placement as DTensorPlacement,
-    Replicate as DTensorReplicate,
-    Shard as DTensorShard,
-)
 from typing_extensions import override
 
-from ._dtensor_utils import _compute_local_shape_and_chunks, _is_shard_like
 from ._plan_cache import _LayoutPlanCache
 from .checkpoint_layout import SafetensorsSerialization
 from .checkpointable import CheckpointableTensor
+from .checkpointable_tensor_metadata import _chunks
 from .distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
@@ -62,8 +54,6 @@ from .dtensor_metadata import (
     DTensorShardingMetadata,
     get_device_mesh_spec,
     ReplicateSpec,
-    ShardSpec,
-    StridedShardSpec,
 )
 from .resharding import (
     LoadPlan,
@@ -127,24 +117,6 @@ def _holds_whole_tensor(
     )
 
 
-def _whole_tensor_chunks(
-    metadata: UnannotatedTensorShardingMetadata,
-) -> tuple[TensorChunk, ...]:
-    """The single chunk of a tensor held whole, or none if it is empty."""
-    shape = metadata.global_shape
-    if 0 in shape:
-        return ()
-    zeros = (0,) * len(shape)
-    return (
-        TensorChunk(
-            global_shape=shape,
-            global_offset=zeros,
-            local_offset=zeros,
-            local_size=shape,
-        ),
-    )
-
-
 def _is_whole_checkpointable_tensor(
     annotation: CheckpointableTensor, shape: tuple[int, ...]
 ) -> bool:
@@ -159,163 +131,6 @@ def _is_whole_checkpointable_tensor(
 
 
 _TensorMetadata = DTensorShardingMetadata | UnannotatedTensorShardingMetadata
-
-
-def _chunks_of(metadata: _TensorMetadata, rank: int) -> tuple[TensorChunk, ...]:
-    """Return this rank's chunks; unannotated tensors are held whole."""
-    if isinstance(metadata, UnannotatedTensorShardingMetadata):
-        return _whole_tensor_chunks(metadata)
-    return _local_chunks(metadata, rank)
-
-
-def _to_dtensor_placements(
-    metadata: DTensorShardingMetadata,
-) -> list[DTensorPlacement]:
-    """Convert DTensorShardingMetadata placements to DTensor placement types.
-
-    Args:
-        metadata: DTensorShardingMetadata containing ShardSpec/ReplicateSpec placements.
-
-    Returns:
-        List of DTensor placement objects (Shard/StridedShard/Replicate).
-
-    Raises:
-        ValueError: If an unsupported placement type is encountered.
-    """
-    placements: list[DTensorPlacement] = []
-    for p in metadata.placements:
-        if isinstance(p, StridedShardSpec):
-            placements.append(DTensorStridedShard(p.dim, split_factor=p.split_factor))
-        elif isinstance(p, ShardSpec):
-            placements.append(DTensorShard(p.dim))
-        elif isinstance(p, ReplicateSpec):
-            placements.append(DTensorReplicate())
-        else:
-            raise ValueError(f"Unsupported placement type: {type(p)}")
-    return placements
-
-
-def _mesh_coordinate(metadata: DTensorShardingMetadata, rank: int) -> tuple[int, ...]:
-    """The coordinate of ``rank`` in the metadata's mesh.
-
-    Raises:
-        ValueError: If the rank is not in the mesh.
-    """
-    coordinate = metadata.mesh_spec.get_coordinate(rank)
-    if coordinate is None:
-        raise ValueError(
-            f"Rank {rank} not found in mesh with data {metadata.mesh_spec.mesh_data}"
-        )
-    return coordinate
-
-
-def _local_chunks(
-    metadata: DTensorShardingMetadata,
-    rank: int,
-) -> tuple[TensorChunk, ...]:
-    """The non-empty chunks of the global tensor that a rank's local tensor holds.
-
-    Placements without a `_StridedShard` give one chunk, at local offset zero,
-    unless the local tensor is empty. Chunks are not merged, even where several
-    together form one rectangle of the global tensor (a `_StridedShard` on a mesh
-    dim of size 1, say). Together the chunks cover the local tensor, each element
-    once.
-
-    Args:
-        metadata: DTensor sharding metadata describing the distribution.
-        rank: The rank whose local tensor to describe.
-
-    Returns:
-        The chunks in the order the placements produce them; empty if the rank's
-        local tensor has no elements.
-
-    Raises:
-        ValueError: If the rank is not in the mesh, or a placement is unsupported.
-    """
-    coordinate = _mesh_coordinate(metadata, rank)
-    placements = _to_dtensor_placements(metadata)
-    # Only shard-like placements read their mesh coordinate.
-    shard_coordinate = [
-        coord if _is_shard_like(placement) else None
-        for coord, placement in zip(coordinate, placements)
-    ]
-    _, global_offsets, local_offsets, local_sizes = _compute_local_shape_and_chunks(
-        metadata.global_shape,
-        metadata.mesh_spec.mesh_shape,
-        shard_coordinate,
-        placements,
-    )
-    # Outside LocalTensorMode, every value is an int.
-    return tuple(
-        TensorChunk(
-            global_shape=metadata.global_shape,
-            global_offset=global_offset,
-            local_offset=local_offset,
-            local_size=size,
-        )
-        for global_offset, local_offset, size in zip(
-            global_offsets, local_offsets, local_sizes
-        )
-        if 0 not in size
-    )
-
-
-def compute_local_shard_info(
-    metadata: DTensorShardingMetadata,
-    rank: int,
-) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Compute local shape and global offset for a rank given DTensor metadata.
-
-    Uses DTensor's `_compute_local_shape_and_global_offset` internally,
-    converting our placement specs to DTensor placements. One offset describes
-    the local tensor only if it is a single rectangle of the global tensor. A
-    `_StridedShard` can leave a rank holding several chunks; this accepts them
-    only if they sit at the same offset relative to the local tensor and tile it,
-    and rejects them otherwise.
-
-    Args:
-        metadata: DTensor sharding metadata describing the distribution.
-        rank: The rank to compute shard info for.
-
-    Returns:
-        Tuple of (local_shape, global_offset) as tuples of ints.
-
-    Raises:
-        ValueError: If the rank is not in the mesh, or its local tensor holds
-            several chunks of the global tensor that one offset cannot describe.
-    """
-    coordinate = _mesh_coordinate(metadata, rank)
-    placements = _to_dtensor_placements(metadata)
-
-    local_shape, global_offset = _compute_local_shape_and_global_offset(
-        torch.Size(metadata.global_shape),
-        metadata.mesh_spec.mesh_shape,
-        list(coordinate),
-        placements,
-    )
-
-    if any(isinstance(p, DTensorStridedShard) for p in placements):
-        chunks = _local_chunks(metadata, rank)
-        # Goes away once HF consolidation reads chunks instead of one offset.
-        if len(chunks) > 1:
-            offsets = {
-                tuple(glob - loc for glob, loc in zip(c.global_offset, c.local_offset))
-                for c in chunks
-            }
-            # The chunks are disjoint and inside the local tensor, so if their
-            # sizes add up to its size, they tile it.
-            if len(offsets) != 1 or sum(
-                math.prod(c.local_size) for c in chunks
-            ) != math.prod(local_shape):
-                raise ValueError(
-                    f"Rank {rank}'s local tensor holds {len(chunks)} separate "
-                    f"chunks of the global tensor with placements "
-                    f"{metadata.placements}, which a single global offset cannot "
-                    "describe"
-                )
-            return tuple(local_shape), offsets.pop()
-
-    return local_shape, global_offset
 
 
 def _intersect_slices(s1: TensorSlice, s2: TensorSlice) -> TensorSlice | None:
@@ -411,7 +226,7 @@ def _plan_layout(
     Source ranks whose chunks equal those of a rank already planned, as
     replicated ranks' do, are skipped.
     """
-    target_chunks = _chunks_of(target_sharding, current_rank)
+    target_chunks = _chunks(target_sharding, current_rank)
     targets = [(chunk, chunk.global_slice) for chunk in target_chunks]
     load_plans: list[LoadPlan] = []
     seen_source_chunks: set[tuple[TensorChunk, ...]] = set()
@@ -425,7 +240,7 @@ def _plan_layout(
         ) and src_sharding.global_shape != target_sharding.global_shape:
             return _LayoutPlan((), False, bool(target_chunks))
         for src_rank in group.ranks:
-            src_chunks = _chunks_of(src_sharding, src_rank)
+            src_chunks = _chunks(src_sharding, src_rank)
             if src_chunks in seen_source_chunks:
                 continue
             seen_source_chunks.add(src_chunks)

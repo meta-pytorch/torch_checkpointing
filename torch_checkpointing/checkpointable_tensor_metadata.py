@@ -8,9 +8,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, overload
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -20,9 +20,20 @@ from torch.distributed.tensor.placement_types import (
     Shard as DTensorShard,
 )
 
-from ._dtensor_utils import compute_local_shape_and_chunks
+from ._dtensor_utils import (
+    _compute_local_shape_and_chunks,
+    _is_shard_like,
+    compute_local_shape_and_chunks,
+)
 from .checkpointable import CheckpointableTensor
-from .distributed_metadata import ShardingMetadata
+from .distributed_metadata import ShardingMetadata, UnannotatedTensorShardingMetadata
+from .dtensor_metadata import (
+    _mesh_coordinate,
+    _to_dtensor_placements,
+    DTensorShardingMetadata,
+    ReplicateSpec,
+)
+from .tensor_chunk import TensorChunk
 
 
 def _nested_tuple(entries: Sequence[Sequence[int]]) -> tuple[tuple[int, ...], ...]:
@@ -231,3 +242,94 @@ class CheckpointableTensorShardingMetadata(
     def equivalent_ranks(self) -> tuple[int, ...] | None:
         """Annotations are rank-specific, so this metadata cannot be compacted by rank."""
         return None
+
+
+@overload
+def _chunks(
+    metadata: CheckpointableTensorShardingMetadata | UnannotatedTensorShardingMetadata,
+    rank: int | None = None,
+) -> tuple[TensorChunk, ...]: ...
+
+
+@overload
+def _chunks(
+    metadata: (
+        CheckpointableTensorShardingMetadata
+        | UnannotatedTensorShardingMetadata
+        | DTensorShardingMetadata
+    ),
+    rank: int,
+) -> tuple[TensorChunk, ...]: ...
+
+
+def _chunks(
+    metadata: (
+        CheckpointableTensorShardingMetadata
+        | UnannotatedTensorShardingMetadata
+        | DTensorShardingMetadata
+    ),
+    rank: int | None = None,
+) -> tuple[TensorChunk, ...]:
+    """The non-empty chunks of the global tensor ``metadata`` describes.
+
+    A ``CheckpointableTensorShardingMetadata`` lists its chunks directly; an
+    ``UnannotatedTensorShardingMetadata`` holds the whole tensor as one chunk.
+    A ``DTensorShardingMetadata`` requires ``rank`` and produces the chunks its
+    placements give that rank: one at local offset zero without a
+    ``_StridedShard``, unless the local tensor is empty. Chunks are not merged,
+    even where several together form one rectangle of the global tensor (a
+    ``_StridedShard`` on a mesh dim of size 1, say); together, a rank's chunks
+    cover its local tensor, each element once.
+
+    Computed on each call, and deliberately not kept on the metadata, which
+    lives as long as the checkpoint's: a caller keeps the result only as long
+    as it needs it.
+
+    Raises:
+        ValueError: If ``metadata`` is a ``DTensorShardingMetadata`` and
+            ``rank`` is ``None`` or not in its mesh, or a placement is
+            unsupported.
+    """
+    shape = tuple(metadata.global_shape)
+    chunks: Iterable[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]]
+    if isinstance(metadata, DTensorShardingMetadata):
+        if rank is None:
+            raise ValueError("rank is required for DTensorShardingMetadata")
+        coordinate = _mesh_coordinate(metadata, rank)
+        if all(isinstance(p, ReplicateSpec) for p in metadata.placements):
+            zeros = (0,) * len(shape)
+            chunks = ((zeros, zeros, shape),)
+        else:
+            placements = _to_dtensor_placements(metadata)
+            # Only shard-like placements read their mesh coordinate.
+            shard_coordinate = [
+                coord if _is_shard_like(placement) else None
+                for coord, placement in zip(coordinate, placements)
+            ]
+            _, global_offsets, local_offsets, local_sizes = (
+                _compute_local_shape_and_chunks(
+                    shape,
+                    metadata.mesh_spec.mesh_shape,
+                    shard_coordinate,
+                    placements,
+                )
+            )
+            # Outside LocalTensorMode, every value is an int.
+            chunks = zip(global_offsets, local_offsets, local_sizes)
+    elif isinstance(metadata, UnannotatedTensorShardingMetadata):
+        zeros = (0,) * len(shape)
+        chunks = ((zeros, zeros, shape),)
+    else:
+        chunks = zip(
+            metadata.global_offsets, metadata.local_offsets, metadata.local_sizes
+        )
+    return tuple(
+        TensorChunk(
+            global_shape=shape,
+            global_offset=global_offset,
+            local_offset=local_offset,
+            local_size=local_size,
+        )
+        for global_offset, local_offset, local_size in chunks
+        if all(local_size)
+    )

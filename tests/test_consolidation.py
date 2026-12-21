@@ -33,8 +33,8 @@ from torch_checkpointing.checkpoint_layout import (
     LayoutInfo,
     SafetensorsSerialization,
 )
-from torch_checkpointing.checkpointable_tensor_metadata import (
-    CheckpointableTensorShardingMetadata,
+from torch_checkpointing.checkpointable_tensor_resharder import (
+    CheckpointableTensorResharder,
 )
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
@@ -56,6 +56,7 @@ from torch_checkpointing.hf.consolidation import (
     _process_output_file,
     _read_safetensors_file_metadata_by_rank,
     _read_tensor_data_into,
+    _SerializedTensor,
     consolidate_hf_safetensors_checkpoint,
 )
 from torch_checkpointing.safetensors_metadata import SafetensorsFileMetadata
@@ -464,7 +465,7 @@ def test_safetensors_file_metadata_reads_unresolved_file_header(
     )
 
 
-def test_build_fqn_to_tensor_chunks_selects_one_complete_metadata_group() -> None:
+def test_build_fqn_to_serialized_tensors_selects_one_complete_metadata_group() -> None:
     # Both groups shard the same tensor two ways, over disjoint rank pairs.
     groups = [
         GlobalObjectMetadata(
@@ -486,23 +487,22 @@ def test_build_fqn_to_tensor_chunks_selects_one_complete_metadata_group() -> Non
     ]
     ranks = (0, 1, 2, 3)
 
-    result = consolidation_module._build_fqn_to_tensor_chunks(
+    result = consolidation_module._build_fqn_to_serialized_tensors(
         {("weight",): groups},
-        {rank: _layout(f"model_{rank}.safetensors") for rank in ranks},
         {rank: _two_element_file_metadata(rank) for rank in ranks},
     )["weight"]
 
-    assert [file_path for file_path, _, _ in result] == [
+    assert [serialized.file_path for serialized in result] == [
         "model_0.safetensors",
         "model_3.safetensors",
     ]
-    assert [tensor_chunk.global_offset for _, _, tensor_chunk in result] == [
-        (0,),
-        (2,),
-    ]
+    assert [
+        [tensor_chunk.global_offset for tensor_chunk in serialized.chunks]
+        for serialized in result
+    ] == [[(0,)], [(2,)]]
 
 
-def test_build_fqn_to_tensor_chunks_resolves_strided_shard(tmp_path: Path) -> None:
+def test_build_fqn_to_serialized_tensors_resolves_strided_shard(tmp_path: Path) -> None:
     """FSDP + TP emits StridedShard; each rank still holds one contiguous block."""
     sharding_metadata = DTensorShardingMetadata(
         global_shape=(8, 2),
@@ -526,7 +526,7 @@ def test_build_fqn_to_tensor_chunks_resolves_strided_shard(tmp_path: Path) -> No
             file_path=os.fspath(file_path),
         )
 
-    tensor_chunks = consolidation_module._build_fqn_to_tensor_chunks(
+    serialized_tensors = consolidation_module._build_fqn_to_serialized_tensors(
         {
             ("weight",): [
                 GlobalObjectMetadata(
@@ -534,21 +534,24 @@ def test_build_fqn_to_tensor_chunks_resolves_strided_shard(tmp_path: Path) -> No
                 )
             ]
         },
-        {rank: _layout(f"model_{rank}.safetensors") for rank in range(4)},
         file_metadata_by_rank,
     )["weight"]
 
     assert {
-        file_path: tensor_chunk.global_offset
-        for file_path, _, tensor_chunk in tensor_chunks
+        serialized.file_path: tuple(
+            tensor_chunk.global_offset for tensor_chunk in serialized.chunks
+        )
+        for serialized in serialized_tensors
     } == {
-        file_metadata_by_rank[0].file_path: (0, 0),
-        file_metadata_by_rank[1].file_path: (4, 0),
-        file_metadata_by_rank[2].file_path: (2, 0),
-        file_metadata_by_rank[3].file_path: (6, 0),
+        file_metadata_by_rank[0].file_path: ((0, 0),),
+        file_metadata_by_rank[1].file_path: ((4, 0),),
+        file_metadata_by_rank[2].file_path: ((2, 0),),
+        file_metadata_by_rank[3].file_path: ((6, 0),),
     }
     assert all(
-        tensor_chunk.local_size == (2, 2) for _, _, tensor_chunk in tensor_chunks
+        [tensor_chunk.local_size for tensor_chunk in serialized.chunks] == [(2, 2)]
+        and serialized.chunks[0].global_shape == (8, 2)
+        for serialized in serialized_tensors
     )
 
 
@@ -598,6 +601,41 @@ def test_consolidate_hf_safetensors_strided_shard_on_a_one_rank_mesh(
     torch.testing.assert_close(consolidated["weight"], full_weight, rtol=0, atol=0)
 
 
+def test_consolidate_hf_safetensors_strided_shard_with_separate_chunks(
+    tmp_path: Path,
+) -> None:
+    """A StridedShard can leave a rank holding rows that are not adjacent in the
+    global tensor, which no single offset describes: rank 0 holds rows 0, 2 and
+    4, and rank 1 rows 1, 3 and 5."""
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    full_weight = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    for rank in range(2):
+        safetensors_save_file(
+            {"weight": full_weight[rank::2].contiguous()},
+            checkpoint_path / f"model_{rank}.safetensors",
+        )
+    _write_metadata(
+        checkpoint_path,
+        sharding_metadata=DTensorShardingMetadata(
+            global_shape=(6, 4),
+            dtype=str(torch.float32),
+            stride=(4, 1),
+            mesh_spec=get_device_mesh_spec(
+                device_type="cpu", mesh_shape=(2,), mesh_data=(0, 1)
+            ),
+            placements=(StridedShardSpec(dim=0, split_factor=3),),
+        ),
+    )
+
+    consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path), item_key="model")
+
+    consolidated = safetensors_load_file(
+        checkpoint_path / "model-00001-of-00001.safetensors"
+    )
+    torch.testing.assert_close(consolidated["weight"], full_weight, rtol=0, atol=0)
+
+
 def test_read_safetensors_file_metadata_by_rank_uses_only_declared_layouts(
     tmp_path: Path,
 ) -> None:
@@ -618,7 +656,9 @@ def test_read_safetensors_file_metadata_by_rank_uses_only_declared_layouts(
     assert set(file_metadata_by_rank[3].tensors) == {"explicit"}
 
 
-def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> None:
+def test_process_output_file_rejects_multiple_scalar_serialized_tensors(
+    tmp_path: Path,
+) -> None:
     source_files = [
         tmp_path / "scalar_0.safetensors",
         tmp_path / "scalar_1.safetensors",
@@ -626,14 +666,19 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
     for source_rank, source_file in enumerate(source_files):
         safetensors_save_file({"scalar": torch.tensor(source_rank)}, source_file)
     storage = LocalFileSystemStorageConfig(use_direct_io=False).create_storage()
-    tensor_chunks = [
-        (
-            os.fspath(source_file),
-            SafetensorsFileMetadata.from_file(
+    serialized_tensors = [
+        _SerializedTensor(
+            file_path=os.fspath(source_file),
+            written_tensor=SafetensorsFileMetadata.from_file(
                 storage=storage, file_path=os.fspath(source_file)
             ).tensors["scalar"],
-            TensorChunk(
-                global_shape=(), global_offset=(), local_offset=(), local_size=()
+            chunks=(
+                TensorChunk(
+                    global_shape=(),
+                    global_offset=(),
+                    local_offset=(),
+                    local_size=(),
+                ),
             ),
         )
         for source_file in source_files
@@ -649,11 +694,11 @@ def test_process_output_file_rejects_multiple_scalar_slices(tmp_path: Path) -> N
         ) as read_executor:
             with pytest.raises(
                 AssertionError,
-                match="Scalar tensors require exactly one source slice",
+                match="Scalar tensors require exactly one serialized tensor",
             ):
                 _process_output_file(
                     os.fspath(tmp_path / "output.safetensors"),
-                    {"scalar": tensor_chunks},
+                    {"scalar": serialized_tensors},
                     storage,
                     read_executor,
                     1,
@@ -759,18 +804,20 @@ def test_reader_handles_are_reused_across_tensors(tmp_path: Path) -> None:
     ) as stream_read:
         try:
             for fqn in ("a", "b"):
-                source_slice = (
-                    file_metadata.file_path,
-                    file_metadata.tensors[fqn],
-                    TensorChunk(
-                        global_shape=(2, 2),
-                        global_offset=(0, 0),
-                        local_offset=(0, 0),
-                        local_size=(2, 2),
+                serialized_tensor = _SerializedTensor(
+                    file_path=file_metadata.file_path,
+                    written_tensor=file_metadata.tensors[fqn],
+                    chunks=(
+                        TensorChunk(
+                            global_shape=(2, 2),
+                            global_offset=(0, 0),
+                            local_offset=(0, 0),
+                            local_size=(2, 2),
+                        ),
                     ),
                 )
                 consolidation_module._read_full_tensor_into_from_storage(
-                    [source_slice],
+                    [serialized_tensor],
                     storage,
                     memoryview(bytearray(2 * 2 * 4)),
                     handles,
@@ -1105,13 +1152,13 @@ def test_consolidate_hf_safetensors_exports_plain_only_item(
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
     plain = torch.tensor([3.0, 4.0])
-    safetensors_save_file(
-        {"plain": plain},
-        checkpoint_path / "model_0.safetensors",
-    )
+    for rank in (0, 1):
+        safetensors_save_file(
+            {"plain": plain},
+            checkpoint_path / f"model_{rank}.safetensors",
+        )
     _write_metadata(
         checkpoint_path,
-        rank_to_file_path={0: "model_0.safetensors", 1: None},
         nested_path=("plain",),
         sharding_metadata=_replicated_tensor_metadata(plain),
     )
@@ -1168,6 +1215,175 @@ def test_consolidate_hf_safetensors_exports_plain_item_from_metadata(
         "exp_avg": output_file.name,
         "step": output_file.name,
     }
+
+
+def test_consolidate_hf_safetensors_writes_a_tensor_with_no_elements(
+    tmp_path: Path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint"
+    checkpoint_path.mkdir()
+    weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    empty = torch.zeros(0, 4)
+    for rank in (0, 1):
+        safetensors_save_file(
+            {"weight": weight, "empty": empty},
+            checkpoint_path / f"model_{rank}.safetensors",
+        )
+    _write_metadata(
+        checkpoint_path,
+        metadata_by_path={
+            ("weight",): _replicated_tensor_metadata(weight),
+            ("empty",): _replicated_tensor_metadata(empty),
+        },
+    )
+
+    consolidate_hf_safetensors_checkpoint(
+        os.fspath(checkpoint_path),
+        fqn_to_index_mapping={"weight": 1, "empty": 1},
+        item_key="model",
+    )
+
+    consolidated = safetensors_load_file(
+        checkpoint_path / "model-00001-of-00001.safetensors"
+    )
+    torch.testing.assert_close(consolidated["weight"], weight)
+    assert consolidated["empty"].shape == (0, 4)
+
+
+_GLOBAL = torch.arange(48, dtype=torch.float32).reshape(8, 6)
+
+
+def _annotated(
+    local: torch.Tensor,
+    global_offsets: tuple[tuple[int, ...], ...],
+    local_offsets: tuple[tuple[int, ...], ...],
+    local_sizes: tuple[tuple[int, ...], ...],
+) -> torch.Tensor:
+    """Give ``local`` the attributes of a ``CheckpointableTensor`` of ``_GLOBAL``."""
+    local.global_shape = tuple(_GLOBAL.shape)
+    local.global_offsets = global_offsets
+    local.local_offsets = local_offsets
+    local.local_sizes = local_sizes
+    return local
+
+
+def _consolidate_resharder_save(
+    checkpoint_path: Path, states: list[dict[str, torch.Tensor]]
+) -> dict[str, torch.Tensor]:
+    """Save each rank's state as ``CheckpointableTensorResharder`` saves it, then consolidate.
+
+    Ranks that record equal metadata for a tensor are grouped, as the save
+    merges them.
+    """
+    checkpoint_path.mkdir()
+    nested_path_to_metadata: dict[NestedPath, list[GlobalObjectMetadata]] = {}
+    for rank, state in enumerate(states):
+        safetensors_save_file(state, checkpoint_path / f"model_{rank}.safetensors")
+        recorded: dict[NestedPath, ShardingMetadata] = (
+            CheckpointableTensorResharder().extract_sharding_metadata("model", state)
+        )
+        for path, sharding_metadata in recorded.items():
+            groups = nested_path_to_metadata.setdefault(path, [])
+            same = [g for g in groups if g.sharding_metadata == sharding_metadata]
+            if same:
+                groups[groups.index(same[0])] = GlobalObjectMetadata(
+                    sharding_metadata=sharding_metadata, ranks=(*same[0].ranks, rank)
+                )
+            else:
+                groups.append(
+                    GlobalObjectMetadata(
+                        sharding_metadata=sharding_metadata, ranks=(rank,)
+                    )
+                )
+    metadata = DistributedMetadata(
+        metadata={
+            "model": DistributedItemMetadata(
+                nested_path_to_metadata=nested_path_to_metadata,
+                rank_to_layout_info={
+                    rank: _layout(f"model_{rank}.safetensors")
+                    for rank in range(len(states))
+                },
+            )
+        },
+        world_size=len(states),
+    )
+    with open(checkpoint_path / "metadata.pkl", "wb") as f:
+        pickle.dump(metadata.to_dict(), f)
+
+    consolidate_hf_safetensors_checkpoint(
+        os.fspath(checkpoint_path),
+        fqn_to_index_mapping=dict.fromkeys(
+            {fqn for state in states for fqn in state}, 1
+        ),
+        item_key="model",
+    )
+    return safetensors_load_file(checkpoint_path / "model-00001-of-00001.safetensors")
+
+
+def test_consolidate_hf_safetensors_reads_checkpointable_tensor_chunks(
+    tmp_path: Path,
+) -> None:
+    padding_row = torch.full((1, 6), -1.0)
+    padding_column = torch.full((8, 1), -1.0)
+    states = [
+        {
+            # Rows 0-1 and 4-5, after a row of padding.
+            "rows": _annotated(
+                torch.cat([padding_row, _GLOBAL[0:2], _GLOBAL[4:6]]),
+                global_offsets=((0, 0), (4, 0)),
+                local_offsets=((1, 0), (3, 0)),
+                local_sizes=((2, 6), (2, 6)),
+            ),
+            # Columns 0-2, after a column of padding, so the bytes of the
+            # chunk are not contiguous in the file.
+            "columns": _annotated(
+                torch.cat([padding_column, _GLOBAL[:, 0:3]], dim=1),
+                global_offsets=((0, 0),),
+                local_offsets=((0, 1),),
+                local_sizes=((8, 3),),
+            ),
+        },
+        {
+            # Rows 2-3 and 6-7, before a row of padding.
+            "rows": _annotated(
+                torch.cat([_GLOBAL[2:4], _GLOBAL[6:8], padding_row]),
+                global_offsets=((2, 0), (6, 0)),
+                local_offsets=((0, 0), (2, 0)),
+                local_sizes=((2, 6), (2, 6)),
+            ),
+            # Columns 3-5, before a column of padding.
+            "columns": _annotated(
+                torch.cat([_GLOBAL[:, 3:6], padding_column], dim=1),
+                global_offsets=((0, 3),),
+                local_offsets=((0, 0),),
+                local_sizes=((8, 3),),
+            ),
+        },
+    ]
+
+    consolidated = _consolidate_resharder_save(tmp_path / "checkpoint", states)
+
+    assert consolidated.keys() == {"rows", "columns"}
+    torch.testing.assert_close(consolidated["rows"], _GLOBAL)
+    torch.testing.assert_close(consolidated["columns"], _GLOBAL)
+
+
+def test_consolidate_hf_safetensors_writes_checkpointable_tensors_with_no_elements(
+    tmp_path: Path,
+) -> None:
+    # "unlisted" lists no chunks, as a CheckpointableTensor with no elements may.
+    unlisted = torch.zeros(0, 6)
+    unlisted.global_shape = (0, 6)
+    unlisted.global_offsets = ()
+    unlisted.local_offsets = ()
+    unlisted.local_sizes = ()
+    states = [{"plain": torch.zeros(0, 4), "unlisted": unlisted} for _ in range(2)]
+
+    consolidated = _consolidate_resharder_save(tmp_path / "checkpoint", states)
+
+    assert consolidated.keys() == {"plain", "unlisted"}
+    assert consolidated["plain"].shape == (0, 4)
+    assert consolidated["unlisted"].shape == (0, 6)
 
 
 def test_consolidate_hf_safetensors_rejects_header_fqn_missing_from_metadata(
@@ -1634,15 +1850,13 @@ def test_consolidate_hf_safetensors_rejects_dtype_mismatch_against_metadata(
         )
 
 
-def test_consolidate_hf_safetensors_ignores_unused_rank_layout(
+def test_consolidate_hf_safetensors_rejects_a_listed_rank_without_a_file(
     tmp_path: Path,
 ) -> None:
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
-
-    full_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
     safetensors_save_file(
-        {"weight": full_weight.contiguous()},
+        {"weight": torch.arange(8, dtype=torch.float32).reshape(4, 2)},
         checkpoint_path / "model_0.safetensors",
     )
     _write_metadata(
@@ -1651,16 +1865,15 @@ def test_consolidate_hf_safetensors_ignores_unused_rank_layout(
         sharding_metadata=_dtensor_metadata(placements=(ReplicateSpec(),)),
     )
 
-    consolidate_hf_safetensors_checkpoint(
-        os.fspath(checkpoint_path),
-        fqn_to_index_mapping={"weight": 1},
-        item_key="model",
-    )
-
-    consolidated = safetensors_load_file(
-        checkpoint_path / "model-00001-of-00001.safetensors"
-    )
-    torch.testing.assert_close(consolidated["weight"], full_weight)
+    with pytest.raises(
+        ValueError,
+        match="lists rank 1 as holding 'weight', but it wrote no safetensors file",
+    ):
+        consolidate_hf_safetensors_checkpoint(
+            os.fspath(checkpoint_path),
+            fqn_to_index_mapping={"weight": 1},
+            item_key="model",
+        )
 
 
 def test_consolidate_hf_safetensors_validates_all_replicated_sources(
@@ -1885,32 +2098,31 @@ def test_consolidate_hf_safetensors_rejects_invalid_unannotated_groups(
     assert not (checkpoint_path / "model.safetensors.index.json").exists()
 
 
-def test_consolidate_hf_safetensors_rejects_checkpointable_tensor_metadata(
+def test_consolidate_hf_safetensors_rejects_checkpointable_chunk_past_written_shape(
     tmp_path: Path,
 ) -> None:
     checkpoint_path = tmp_path / "checkpoint"
     checkpoint_path.mkdir()
+    annotated = torch.ones(4, 16)
+    annotated.global_shape = (4, 16)
+    annotated.global_offsets = ((0, 0),)
+    annotated.local_offsets = ((0, 0),)
+    annotated.local_sizes = ((4, 16),)
+    sharding = CheckpointableTensorResharder().extract_sharding_metadata(
+        "model", {"weight": annotated}
+    )[("weight",)]
+    # Written tensor is smaller than the chunk's local_size (4, 16).
     safetensors_save_file(
-        {"weight": torch.ones(4, 2)}, checkpoint_path / "model_0.safetensors"
+        {"weight": torch.ones(1, 16)}, checkpoint_path / "model_0.safetensors"
     )
     _write_groups_metadata(
         checkpoint_path,
-        {
-            ("weight",): [
-                (
-                    CheckpointableTensorShardingMetadata(
-                        global_shape=(4, 2),
-                        global_offsets=((0, 0),),
-                        local_offsets=((0, 0),),
-                        local_sizes=((4, 2),),
-                        dtype=str(torch.float32),
-                    ),
-                    (0,),
-                )
-            ]
-        },
+        {("weight",): [(sharding, (0,))]},
         rank_to_file_path={0: "model_0.safetensors"},
     )
 
-    with pytest.raises(AssertionError, match="only supports DTensor metadata"):
+    with pytest.raises(
+        ValueError,
+        match=r"safetensors shape \(1, 16\) cannot hold its chunks, which extend to \(4, 16\)",
+    ):
         consolidate_hf_safetensors_checkpoint(os.fspath(checkpoint_path))

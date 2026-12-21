@@ -35,10 +35,8 @@ from torch_checkpointing.checkpoint_base import (
 )
 from torch_checkpointing.checkpoint_layout import default_torch_layout_info
 from torch_checkpointing.checkpoint_reader import CheckpointReader
-from torch_checkpointing.default_resharder import (
-    compute_local_shard_info,
-    DefaultResharder,
-)
+from torch_checkpointing.checkpointable_tensor_metadata import _chunks
+from torch_checkpointing.default_resharder import DefaultResharder
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
@@ -928,7 +926,7 @@ class TestDefaultResharder(DTensorTestBase):
 
 
 @pytest.mark.parametrize("rank", range(4))
-def test_compute_local_shard_info_matches_dtensor_for_strided_shard(rank: int) -> None:
+def test_chunks_match_dtensor_for_strided_shard(rank: int) -> None:
     """Strided shard geometry must agree with DTensor's own computation."""
     placements = (StridedShardSpec(dim=0, split_factor=2), ShardSpec(dim=0))
     metadata = DTensorShardingMetadata(
@@ -944,7 +942,7 @@ def test_compute_local_shard_info_matches_dtensor_for_strided_shard(rank: int) -
         placements=placements,
     )
 
-    local_shape, global_offset = compute_local_shard_info(metadata, rank)
+    (chunk,) = _chunks(metadata, rank)
 
     expected_shape, expected_offset = _compute_local_shape_and_global_offset(
         torch.Size((8, 2)),
@@ -952,5 +950,6 @@ def test_compute_local_shard_info_matches_dtensor_for_strided_shard(rank: int) -
         [rank // 2, rank % 2],
         [_StridedShard(0, split_factor=2), Shard(0)],
     )
-    assert tuple(local_shape) == tuple(expected_shape)
-    assert tuple(global_offset) == tuple(expected_offset)
+    assert chunk.local_offset == (0, 0)
+    assert chunk.local_size == tuple(expected_shape)
+    assert chunk.global_offset == tuple(expected_offset)

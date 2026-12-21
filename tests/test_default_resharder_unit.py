@@ -26,13 +26,9 @@ from torch_checkpointing.checkpoint_layout import (
     SafetensorsSerialization,
     TorchSerialization,
 )
+from torch_checkpointing.checkpointable_tensor_metadata import _chunks
 from torch_checkpointing.default_load_plan_executor import _slice_tensor
-from torch_checkpointing.default_resharder import (
-    _local_chunks,
-    _to_dtensor_placements,
-    compute_local_shard_info,
-    DefaultResharder,
-)
+from torch_checkpointing.default_resharder import DefaultResharder
 from torch_checkpointing.distributed_metadata import (
     DistributedItemMetadata,
     GlobalObjectMetadata,
@@ -40,6 +36,7 @@ from torch_checkpointing.distributed_metadata import (
     UnannotatedTensorShardingMetadata,
 )
 from torch_checkpointing.dtensor_metadata import (
+    _to_dtensor_placements,
     DeviceMeshSpec,
     DTensorShardingMetadata,
     get_device_mesh_spec,
@@ -196,7 +193,7 @@ def mesh_tensor_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
     ("rank", "global_offset"),
     [(0, (0, 0)), (2, (0, 4)), (1, (4, 0)), (3, (4, 4))],
 )
-def test_compute_local_shard_info_resolves_rank_without_mesh_tensor(
+def test_chunks_resolve_rank_without_mesh_tensor(
     mesh_tensor_forbidden: None, rank: int, global_offset: tuple[int, ...]
 ) -> None:
     metadata = DTensorShardingMetadata(
@@ -209,7 +206,9 @@ def test_compute_local_shard_info_resolves_rank_without_mesh_tensor(
         placements=(ShardSpec(0), ShardSpec(1)),
     )
 
-    assert compute_local_shard_info(metadata, rank) == ((4, 4), global_offset)
+    assert _chunks(metadata, rank) == (
+        TensorChunk((8, 8), global_offset, (0, 0), (4, 4)),
+    )
 
 
 def test_generate_load_plans_resolves_source_ranks_without_mesh_tensor(
@@ -517,7 +516,7 @@ def _local_tensor(
 @pytest.mark.parametrize(
     ("global_shape", "mesh_shape", "placements"), STRIDED_SHARDING_CASES
 )
-def test_local_chunks_rebuild_the_local_tensor(
+def test_chunks_rebuild_the_local_tensor(
     global_shape: tuple[int, ...],
     mesh_shape: tuple[int, ...],
     placements: tuple[ShardSpec | StridedShardSpec | ReplicateSpec, ...],
@@ -527,7 +526,7 @@ def test_local_chunks_rebuild_the_local_tensor(
     for rank in range(math.prod(mesh_shape)):
         expected = _local_tensor(full, metadata, rank)
         actual = torch.full_like(expected, -1)
-        for chunk in _local_chunks(metadata, rank):
+        for chunk in _chunks(metadata, rank):
             assert chunk.global_shape == global_shape
             assert 0 not in chunk.local_size
             local = chunk.local_slice
@@ -537,9 +536,9 @@ def test_local_chunks_rebuild_the_local_tensor(
         assert torch.equal(actual, expected), f"rank {rank}"
 
 
-def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
+def test_chunks_of_a_strided_shard_with_replicate() -> None:
     # Rank 0 holds global rows 0, 1 and 4, 5, at local rows 0, 1 and 2, 3.
-    chunks = _local_chunks(_sharding((8, 2), (2, 2), (SS(0, 2), R())), 0)
+    chunks = _chunks(_sharding((8, 2), (2, 2), (SS(0, 2), R())), 0)
     assert chunks == (
         TensorChunk(
             global_shape=(8, 2),
@@ -558,7 +557,7 @@ def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
 
 # Each chunk is (global_offset, local_offset, local_size).
 @pytest.mark.parametrize(
-    ("mesh_shape", "placements", "rank", "chunks", "shard_info"),
+    ("mesh_shape", "placements", "rank", "chunks"),
     [
         # Global rows 0-3 and 4-7 at local rows 0-3 and 4-7.
         (
@@ -566,7 +565,6 @@ def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
             (SS(0, 2),),
             0,
             (((0, 0), (0, 0), (4, 2)), ((4, 0), (4, 0), (4, 2))),
-            ((8, 2), (0, 0)),
         ),
         # Global rows 4-5 and 6-7 at local rows 0-1 and 2-3.
         (
@@ -574,28 +572,20 @@ def test_local_chunks_of_a_strided_shard_with_replicate() -> None:
             (S(0), SS(0, 2)),
             1,
             (((4, 0), (0, 0), (2, 2)), ((6, 0), (2, 0), (2, 2))),
-            ((4, 2), (4, 0)),
         ),
     ],
 )
-def test_compute_local_shard_info_accepts_chunks_that_one_offset_describes(
+def test_chunks_keep_adjacent_chunks_apart(
     mesh_shape: tuple[int, ...],
     placements: tuple[ShardSpec | StridedShardSpec, ...],
     rank: int,
     chunks: tuple[tuple[tuple[int, ...], ...], ...],
-    shard_info: tuple[tuple[int, ...], tuple[int, ...]],
 ) -> None:
     metadata = _sharding((8, 2), mesh_shape, placements)
     # Planning keeps the chunks as the placements give them.
-    assert _local_chunks(metadata, rank) == tuple(
+    assert _chunks(metadata, rank) == tuple(
         TensorChunk((8, 2), *chunk) for chunk in chunks
     )
-    assert compute_local_shard_info(metadata, rank) == shard_info
-
-
-def test_compute_local_shard_info_rejects_several_chunks() -> None:
-    with pytest.raises(ValueError, match="holds 3 separate chunks"):
-        compute_local_shard_info(_sharding((6, 4), (2,), (SS(0, 3),)), 0)
 
 
 def _plan(

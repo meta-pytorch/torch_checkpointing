@@ -34,6 +34,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import (
     _StridedShard as DTensorStridedShard,
+    Placement as DTensorPlacement,
     Replicate as DTensorReplicate,
     Shard as DTensorShard,
 )
@@ -485,3 +486,44 @@ class DTensorShardingMetadata(ShardingMetadata):
     def equivalent_ranks(self) -> tuple[int, ...] | None:
         """Return all ranks in the mesh - they all share identical metadata."""
         return self.mesh_spec.mesh_data
+
+
+def _to_dtensor_placements(
+    metadata: DTensorShardingMetadata,
+) -> list[DTensorPlacement]:
+    """Convert DTensorShardingMetadata placements to DTensor placement types.
+
+    Args:
+        metadata: DTensorShardingMetadata containing ShardSpec/ReplicateSpec placements.
+
+    Returns:
+        List of DTensor placement objects (Shard/StridedShard/Replicate).
+
+    Raises:
+        ValueError: If an unsupported placement type is encountered.
+    """
+    placements: list[DTensorPlacement] = []
+    for p in metadata.placements:
+        if isinstance(p, StridedShardSpec):
+            placements.append(DTensorStridedShard(p.dim, split_factor=p.split_factor))
+        elif isinstance(p, ShardSpec):
+            placements.append(DTensorShard(p.dim))
+        elif isinstance(p, ReplicateSpec):
+            placements.append(DTensorReplicate())
+        else:
+            raise ValueError(f"Unsupported placement type: {type(p)}")
+    return placements
+
+
+def _mesh_coordinate(metadata: DTensorShardingMetadata, rank: int) -> tuple[int, ...]:
+    """The coordinate of ``rank`` in the metadata's mesh.
+
+    Raises:
+        ValueError: If the rank is not in the mesh.
+    """
+    coordinate = metadata.mesh_spec.get_coordinate(rank)
+    if coordinate is None:
+        raise ValueError(
+            f"Rank {rank} not found in mesh with data {metadata.mesh_spec.mesh_data}"
+        )
+    return coordinate
