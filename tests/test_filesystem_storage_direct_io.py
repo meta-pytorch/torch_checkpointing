@@ -30,6 +30,15 @@ class TestDirectIOWithoutOSSupport(TestCase):
     def test_stream_write_falls_back_to_buffered_io(self) -> None:
         storage = LocalFileSystemStorageConfig(use_direct_io=True).create_storage()
         with storage.stream_write(self.path) as stream:
+            self.assertFalse(getattr(stream, "_direct_io", False))
+            stream.write(b"x" * 16)
+        self.assertEqual(self.path.read_bytes(), b"x" * 16)
+
+    def test_single_worker_stream_write_uses_buffered_file_io(self) -> None:
+        storage = LocalFileSystemStorageConfig(
+            use_direct_io=True, write_workers=1
+        ).create_storage()
+        with storage.stream_write(self.path) as stream:
             assert isinstance(stream, io.BufferedWriter)
             self.assertIs(type(stream.raw), io.FileIO)
             stream.write(b"x" * 16)
