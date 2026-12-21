@@ -1375,10 +1375,10 @@ def _source_handle(handles: _ReaderHandles, storage: Storage, file_path: str) ->
     """This thread's handle on ``file_path``, opened on first use."""
     file_handle = handles.by_path.get(file_path)
     if file_handle is None:
-        # Safetensors offsets and Python buffers are not guaranteed to
-        # meet O_DIRECT alignment requirements.
+        # O_DIRECT skips the page cache where the filesystem accepts unaligned
+        # reads; where it does not, the storage falls back to buffered reads.
         file_handle = storage.stream_read(
-            Path(file_path), ReadArgs(pre_read_full_file=False, direct_io=False)
+            Path(file_path), ReadArgs(pre_read_full_file=False, direct_io=True)
         )
         handles.by_path[file_path] = file_handle
     return file_handle
