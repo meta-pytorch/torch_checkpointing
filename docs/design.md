@@ -399,10 +399,15 @@ default, so a load without resharding can find a rank's file without reading
 metadata. An explicit `LayoutInfo.file_path` remains exact. A fixed shared path
 is safe only when the caller selects one rank to write it.
 
-Metadata is written by `role_rank == 0` only. When a barrier is configured, the
-writer stages files under a `tmp_` directory, waits for all ranks at the barrier,
-then renames to the final path for atomicity; `pre_finalize_callback` runs before
-the barrier and `finalize_callback` after. All write hooks accept a
+Metadata is written by `role_rank == 0` only. When a barrier is configured and
+`write_to_temp_dir=True` (the default), the writer stages files under a `tmp_`
+directory and rank 0 renames it onto the final path once every rank has written;
+[Where the barrier fits in a save](distributed_and_resharding.md#where-the-barrier-fits-in-a-save)
+gives the full sequence, including clearing a leftover staging directory and
+`replace_existing`. `pre_finalize_callback` runs before the write barrier and
+`finalize_callback` after the rename. Files a `pre_finalize_callback` writes
+outside the staging directory are not covered by this commit protocol; the
+caller owns their safety. All write hooks accept a
 `CallbackArgs` object containing the phase path, writer storage, and event logger.
 `pre_write_callback` runs with the final destination before any files are written.
 With no barrier configured, the writer

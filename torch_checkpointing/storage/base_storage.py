@@ -191,11 +191,11 @@ class Storage(ABC):
         ============  ====================  =========================================
         directory     absent                commit: contents land AT ``dst_path``
         directory     empty directory       commit: replace it
-        directory     populated directory   raise ``OSError``
-        directory     file                  raise ``OSError``
+        directory     populated directory   raise ``FileExistsError``
+        directory     file or symlink       raise ``FileExistsError`` (``ENOTDIR``)
         file          absent                commit
         file          existing file         replace it
-        file          directory             raise ``OSError`` (empty or not)
+        file          directory             raise ``FileExistsError`` (empty or not)
         ============  ====================  =========================================
 
         Two rules generate that table, and both exist because getting them
@@ -233,7 +233,12 @@ class Storage(ABC):
                 on the low-priority cleanup. Only applies to directory renames.
 
         Raises:
-            OSError: If the destination is occupied, per the table above.
+            FileExistsError: If the destination is occupied, per the table
+                above, with ``errno.ENOTDIR`` when it is not a directory. A
+                symlink counts as not a directory, whatever it points to. It is
+                an ``OSError``; callers such as
+                ``CheckpointWriterConfig.replace_existing`` rely on this exact
+                type and errno to tell what they may delete.
         """
         pass
 
