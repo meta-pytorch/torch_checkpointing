@@ -835,6 +835,68 @@ def test_default_stager_waits_for_its_device_when_called_from_another_thread(
         stager.close()
 
 
+class _FakeAcceleratorEvent:
+    """A ``torch.Event`` stand-in for an accelerator other than CUDA (e.g. TPU)."""
+
+    def __init__(self, *args: Any, enable_timing: bool = False, **kwargs: Any) -> None:
+        self._enable_timing = enable_timing
+
+    def record(self, stream: Any = None) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+    def elapsed_time(self, end_event: Any) -> float:
+        return 1.0
+
+
+class _FakeAcceleratorStream(contextlib.nullcontext):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+
+
+@contextlib.contextmanager
+def _non_cuda_accelerator() -> Iterator[None]:
+    """Make torch report an accelerator that is not CUDA, as on TPU or MPS."""
+    with (
+        patch("torch.accelerator.is_available", return_value=True),
+        patch("torch.cuda.is_available", return_value=False),
+        patch(
+            "torch.accelerator.current_stream", return_value=_FakeAcceleratorStream()
+        ),
+        patch("torch.Event", _FakeAcceleratorEvent),
+        patch("torch.Stream", _FakeAcceleratorStream),
+        # A CUDA-built wheel without a GPU accepts torch.cuda.device(None)
+        # silently; fail the way a build without CUDA (e.g. TPU) does.
+        patch(
+            "torch.cuda.device",
+            side_effect=RuntimeError("PyTorch was compiled without CUDA support"),
+        ),
+    ):
+        yield
+
+
+@pytest.mark.parametrize("use_async_staging", [False, True])
+def test_default_stager_stages_on_a_non_cuda_accelerator(
+    use_async_staging: bool,
+) -> None:
+    with _non_cuda_accelerator():
+        stager = DefaultStager(
+            CheckpointStagerConfig(
+                use_async_staging=use_async_staging,
+                use_pinned_memory=False,
+                use_non_blocking_copy=False,
+            )
+        )
+        try:
+            value = torch.arange(4.0)
+            staged = ensure_future(stager.stage({"value": value})).result()
+            torch.testing.assert_close(staged["value"], value, rtol=0, atol=0)
+        finally:
+            stager.close()
+
+
 class TestStorageManager(TestCase):
     def test_allocation_context_wraps_only_new_storages(self):
         entered = []
